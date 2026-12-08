@@ -10,7 +10,7 @@ using System.Windows.Automation.Text;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-namespace ImeCaretHint
+namespace ImeCaretIndicator
 {
     static class Program
     {
@@ -23,7 +23,7 @@ namespace ImeCaretHint
         static void Main()
         {
             bool created;
-            using (var mutex = new Mutex(true, "Local\\ImeCaretHint", out created))
+            using (var mutex = new Mutex(true, "Local\\ImeCaretIndicator", out created))
             {
                 if (!created) return;
                 try { if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) SetProcessDPIAware(); } catch { try { SetProcessDPIAware(); } catch { } }
@@ -40,7 +40,7 @@ namespace ImeCaretHint
         const int IMC_GETCONVERSIONMODE = 0x0001;
         const int IMC_GETOPENSTATUS = 0x0005;
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        const string RunValue = "ImeCaretHint";
+        const string RunValue = "ImeCaretIndicator";
 
         readonly Overlay _overlay = new Overlay();
         readonly System.Windows.Forms.Timer _poll = new System.Windows.Forms.Timer();
@@ -170,7 +170,7 @@ namespace ImeCaretHint
             // ImTip-compatible last resort: apps with an IME context but no caret API
             // (WeChat/Qt, some Electron shells) show the hint at the pointer, but only
             // when the input state actually changes - never on window switches.
-            if (!valid && changed)
+            if (!valid && (changed || capsChanged))
             {
                 RECT anchor;
                 if (TryImeAnchor(out anchor))
@@ -621,11 +621,11 @@ namespace ImeCaretHint
             wc.cbSize = Marshal.SizeOf(wc);
             wc.lpfnWndProc = Proc;
             wc.hInstance = GetModuleHandle(null);
-            wc.lpszClassName = "ImeCaretHintOverlay";
+            wc.lpszClassName = "ImeCaretIndicatorOverlay";
             _classAtom = RegisterClassEx(ref wc);
 
             _hwnd = CreateWindowEx(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-                "ImeCaretHintOverlay", "", WS_POPUP, 0, 0, 1, 1, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
+                "ImeCaretIndicatorOverlay", "", WS_POPUP, 0, 0, 1, 1, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
         }
 
         public static GraphicsPath Rounded(Rectangle r, int radius)

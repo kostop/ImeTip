@@ -1,4 +1,4 @@
-# ImeCaretHint
+# ImeCaretIndicator
 
 Windows 上的 macOS 风格中英文输入状态提示：在文本光标**右下角**显示一个深色圆角小方块，内容为 `中` 或 `英`。
 
@@ -20,7 +20,7 @@ Windows 上的 macOS 风格中英文输入状态提示：在文本光标**右下
 
 ## 直接运行（免构建）
 
-下载 [ImeCaretHint.exe](https://github.com/kostop/InputTip-Windows/releases/latest/download/ImeCaretHint.exe) 双击即可，无需安装任何运行时。
+下载 [ImeCaretIndicator.exe](https://github.com/kostop/Windows-IME-Caret-Indicator/releases/latest/download/ImeCaretIndicator.exe) 双击即可，无需安装任何运行时。
 
 首次启动会自动把自身路径写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 实现开机自启；托盘图标右键可关闭自启或退出。
 
@@ -32,7 +32,7 @@ Windows 上的 macOS 风格中英文输入状态提示：在文本光标**右下
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-生成 `ImeCaretHint.exe`，双击运行即可；程序会把自身路径写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 实现开机启动。
+生成 `ImeCaretIndicator.exe`，双击运行即可；程序会把自身路径写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 实现开机启动。
 
 ## 已知限制
 
