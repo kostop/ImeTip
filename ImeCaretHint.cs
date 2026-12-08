@@ -338,8 +338,8 @@ namespace ImeCaretHint
         {
             int s = _dpi;
             bool caps = (GetKeyState(0x14) & 1) != 0;
-            string label = _state + (caps ? "A" : "");
-            int w = Math.Max(16, s * (label.Length > 1 ? 34 : 22) / 96);
+            string label = caps ? "大" : _state;
+            int w = Math.Max(16, s * 22 / 96);
             int h = Math.Max(16, s * 22 / 96);
             int x = caret.Right + Math.Max(3, s * 6 / 96);
             int y = caret.Bottom + Math.Max(3, s * 5 / 96);
