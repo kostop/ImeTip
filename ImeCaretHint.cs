@@ -60,6 +60,9 @@ namespace ImeCaretHint
         KbdHookProc _hookProc;
         DateTime _shiftDownAt;
         DateTime _shiftUpAt;
+        RECT _imeAnchor;
+        DateTime _imeAnchorAt = DateTime.MinValue;
+        IntPtr _imeAnchorHwnd;
         bool _shiftUsedOtherKey;
         bool _pendingShiftFlip;
         string _stateBeforeShift;
@@ -155,13 +158,26 @@ namespace ImeCaretHint
             // ImTip-compatible last resort: apps with an IME context but no caret API
             // (WeChat/Qt, some Electron shells) show the hint at the pointer, but only
             // when the input state actually changes - never on window switches.
-            if (!valid && changed && ImmGetDefaultIMEWnd(fg) != IntPtr.Zero)
+            if (!valid && changed)
             {
-                POINT mp;
-                if (GetCursorPos(out mp))
+                RECT anchor;
+                if (TryImeAnchor(out anchor))
                 {
-                    caret = new RECT(mp.X + 12, mp.Y, mp.X + 13, mp.Y + 18);
-                    valid = true;
+                    _imeAnchor = anchor; _imeAnchorAt = DateTime.Now; _imeAnchorHwnd = fg;
+                    caret = anchor; valid = true;
+                }
+                else if (_imeAnchorHwnd == fg && (DateTime.Now - _imeAnchorAt).TotalSeconds < 10)
+                {
+                    caret = _imeAnchor; valid = true;
+                }
+                else if (ImmGetDefaultIMEWnd(fg) != IntPtr.Zero)
+                {
+                    POINT mp;
+                    if (GetCursorPos(out mp))
+                    {
+                        caret = new RECT(mp.X + 12, mp.Y, mp.X + 13, mp.Y + 18);
+                        valid = true;
+                    }
                 }
             }
 
@@ -264,6 +280,35 @@ namespace ImeCaretHint
             catch { }
             return false;
         }
+
+        static bool TryImeAnchor(out RECT caret)
+        {
+            caret = new RECT();
+            RECT found = new RECT();
+            bool hit = false;
+            EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                if (!IsWindowVisible(h)) return true;
+                var cls = new System.Text.StringBuilder(128);
+                GetClassName(h, cls, cls.Capacity);
+                string c = cls.ToString();
+                if (c.IndexOf("Candidate", StringComparison.OrdinalIgnoreCase) < 0) return true;
+                RECT r;
+                if (!GetWindowRect(h, out r)) return true;
+                int w = r.Right - r.Left, hh = r.Bottom - r.Top;
+                if (w < 120 || hh < 16 || hh > 120) return true;
+                // candidate window sits right under the composition caret
+                found = new RECT(r.Left, r.Top - 24, r.Left + 1, r.Top - 4);
+                hit = true;
+                return false;
+            }, IntPtr.Zero);
+            if (hit) caret = found;
+            return hit;
+        }
+
+        delegate bool EnumWindowsProc(IntPtr h, IntPtr l);
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
 
         static bool TryCaretMsaa(IntPtr hwnd, out RECT caret)
         {

@@ -14,7 +14,8 @@ Windows 上的 macOS 风格中英文输入状态提示：在文本光标**右下
 
 - 输入法状态：`ImmGetDefaultIMEWnd` + `WM_IME_CONTROL`（`IMC_GETOPENSTATUS` / `IMC_GETCONVERSIONMODE`）；对不上报状态的应用，用 Shift 短按推断一次切换
 - 光标位置：`GetGUIThreadInfo` 系统插入符 → MSAA `OBJID_CARET`（Chromium/Electron）→ UI Automation `TextPattern`（含子树搜索）→ 窗口与元素边界校验
-- 全部接口都不支持、但窗口有 IME 上下文时（微信/Qt 等），退化为鼠标指针位置——与 ImTip 文档所述行为一致；该兜底只在输入状态切换时触发，不会因切窗口乱弹
+- 全部接口都不支持时，优先用 **IME 候选窗位置**反推插入符（候选窗由输入法贴光标绘制，微信/Qt、Windows Terminal 的 TUI 都适用），并缓存 10 秒
+- 仍无锚点时（无候选窗、无 IME 上下文）退化为鼠标指针位置——与 ImTip 文档一致；只在输入状态切换时触发
 - 渲染：WPF 矢量绘制到 `RenderTargetBitmap`（预乘 alpha），`UpdateLayeredWindow` 合成
 
 ## 构建
