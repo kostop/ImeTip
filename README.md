@@ -18,6 +18,12 @@ Windows 上的 macOS 风格中英文输入状态提示：在文本光标**右下
 - 仍无锚点时（无候选窗、无 IME 上下文）退化为鼠标指针位置——与 ImTip 文档一致；只在输入状态切换时触发
 - 渲染：WPF 矢量绘制到 `RenderTargetBitmap`（预乘 alpha），`UpdateLayeredWindow` 合成
 
+## 直接运行（免构建）
+
+下载 [ImeCaretHint.exe](https://github.com/kostop/mac-ime-indicator/releases/latest/download/ImeCaretHint.exe) 双击即可，无需安装任何运行时。
+
+首次启动会自动把自身路径写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 实现开机自启；托盘图标右键可关闭自启或退出。
+
 ## 构建
 
 需要 Windows 自带的 .NET Framework 4.8 编译器（无需安装 SDK）：
