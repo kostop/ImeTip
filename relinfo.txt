@@ -1,2 +1,0 @@
-https://github.com/kostop/mac-ime-indicator/releases/tag/v1.0.0
-https://uploads.github.com/repos/kostop/mac-ime-indicator/releases/473507978/assets{?name,label}
