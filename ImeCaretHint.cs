@@ -52,6 +52,10 @@ namespace ImeCaretHint
         readonly MenuItem _autoStartItem;
 
         string _state;          // "中" / "英"
+        bool _capsOn;
+        IntPtr _mouseHook = IntPtr.Zero;
+        MouseHookProc _mouseHookProc;
+        bool _clickPending;
         IntPtr _focus;
         RECT _shownCaret;
         int _dpi = 96;
@@ -86,6 +90,8 @@ namespace ImeCaretHint
 
             _hookProc = HandleHook;
             _hook = SetWindowsHookEx(13 /*WH_KEYBOARD_LL*/, _hookProc, GetModuleHandle(null), 0);
+            _mouseHookProc = HandleMouse;
+            _mouseHook = SetWindowsHookExMouse(14 /*WH_MOUSE_LL*/, _mouseHookProc, GetModuleHandle(null), 0);
 
             _fade.Interval = 16;
             _fade.Tick += FadeTick;
@@ -131,6 +137,10 @@ namespace ImeCaretHint
             catch { }
             if (dpi < 72 || dpi > 480) dpi = 96;
 
+            bool capsNow = (GetKeyState(0x14) & 1) != 0;
+            bool capsChanged = capsNow != _capsOn;
+            _capsOn = capsNow;
+
             string state = QueryState(fg);
 
             if (_pendingShiftFlip && (DateTime.Now - _shiftUpAt).TotalMilliseconds > 140)
@@ -143,7 +153,9 @@ namespace ImeCaretHint
 
             bool changed = state != null && _state != null && state != _state;
             bool focusChanged = fg != _focus;
-            bool wantShow = changed || focusChanged;
+            bool clickShow = _clickPending;
+            _clickPending = false;
+            bool wantShow = changed || focusChanged || capsChanged || clickShow;
 
             _state = state ?? _state;
             _focus = fg;
@@ -459,6 +471,12 @@ namespace ImeCaretHint
             return CallNextHookEx(_hook, nCode, wParam, lParam);
         }
 
+        IntPtr HandleMouse(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && wParam.ToInt32() == 0x0201 /*WM_LBUTTONDOWN*/) _clickPending = true;
+            return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        }
+
         void Hide()
         {
             if (!_overlay.Visible) return;
@@ -525,6 +543,7 @@ namespace ImeCaretHint
             _poll.Stop();
             _fade.Stop();
             if (_hook != IntPtr.Zero) { UnhookWindowsHookEx(_hook); _hook = IntPtr.Zero; }
+            if (_mouseHook != IntPtr.Zero) { UnhookWindowsHookEx(_mouseHook); _mouseHook = IntPtr.Zero; }
             _overlay.Dispose();
             _tray.Visible = false;
             _tray.Dispose();
@@ -557,10 +576,12 @@ namespace ImeCaretHint
         [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder name, int maxCount);
         [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int idHook, KbdHookProc lpfn, IntPtr hMod, uint threadId);
+        [DllImport("user32.dll", EntryPoint = "SetWindowsHookExW")] static extern IntPtr SetWindowsHookExMouse(int idHook, MouseHookProc lpfn, IntPtr hMod, uint threadId);
         [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
         [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int nCode, IntPtr wParam, IntPtr lParam);
         delegate IntPtr KbdHookProc(int nCode, IntPtr wParam, IntPtr lParam);
+        delegate IntPtr MouseHookProc(int nCode, IntPtr wParam, IntPtr lParam);
         [StructLayout(LayoutKind.Sequential)]
         struct KBDLLHOOKSTRUCT { public uint vkCode; public uint scanCode; public uint flags; public uint time; public IntPtr extraInfo; }
         [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
