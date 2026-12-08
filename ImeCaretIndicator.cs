@@ -56,6 +56,9 @@ namespace ImeCaretIndicator
         IntPtr _mouseHook = IntPtr.Zero;
         MouseHookProc _mouseHookProc;
         bool _clickPending;
+        IntPtr _uiaSkipHwnd;
+        DateTime _uiaSkipAt = DateTime.MinValue;
+        readonly System.Windows.Forms.Timer _kick = new System.Windows.Forms.Timer();
         IntPtr _focus;
         RECT _shownCaret;
         int _dpi = 96;
@@ -96,7 +99,10 @@ namespace ImeCaretIndicator
             _fade.Interval = 16;
             _fade.Tick += FadeTick;
 
-            _poll.Interval = 100;
+            _kick.Interval = 30;
+            _kick.Tick += delegate { _kick.Stop(); Poll(null, EventArgs.Empty); };
+
+            _poll.Interval = 55;
             _poll.Tick += Poll;
             _poll.Start();
         }
@@ -143,7 +149,7 @@ namespace ImeCaretIndicator
 
             string state = QueryState(fg);
 
-            if (_pendingShiftFlip && (DateTime.Now - _shiftUpAt).TotalMilliseconds > 140)
+            if (_pendingShiftFlip && (DateTime.Now - _shiftUpAt).TotalMilliseconds > 25)
             {
                 _pendingShiftFlip = false;
                 string before = _stateBeforeShift;
@@ -223,10 +229,12 @@ namespace ImeCaretIndicator
             // 2) MSAA caret object: Chromium / Electron expose the real caret here
             if (TryCaretMsaa(fg, out caret) && Plausible(caret) && InsideWindow(win, haveWin, caret)) return true;
 
-            if (allowUia)
+            bool skipUia = (_uiaSkipHwnd == fg && (DateTime.Now - _uiaSkipAt).TotalSeconds < 15) || UiaUseless(fg);
+            if (allowUia && !skipUia)
             {
                 // 3) UI Automation (browsers, Electron, WinUI)
                 if (TryCaretUia(out caret) && Plausible(caret) && InsideWindow(win, haveWin, caret)) return true;
+                _uiaSkipHwnd = fg; _uiaSkipAt = DateTime.Now;
 
             }
             caret = new RECT();
@@ -368,6 +376,15 @@ namespace ImeCaretIndicator
             catch { return false; }
         }
 
+        static bool UiaUseless(IntPtr hwnd)
+        {
+            var sb = new System.Text.StringBuilder(64);
+            GetClassName(hwnd, sb, sb.Capacity);
+            string c = sb.ToString();
+            return c.StartsWith("Qt", StringComparison.OrdinalIgnoreCase)
+                || c.StartsWith("CASCADIA", StringComparison.OrdinalIgnoreCase);
+        }
+
         static bool Plausible(RECT r)
         {
             int w = r.Right - r.Left;
@@ -435,7 +452,7 @@ namespace ImeCaretIndicator
             if (fresh)
             {
                 _hiding = false;
-                StartFade(0, 240, 120);
+                StartFade(0, 240, 80);
             }
             _shownAt = DateTime.Now;
             _shownCaret = caret;
@@ -464,6 +481,7 @@ namespace ImeCaretIndicator
                         _stateBeforeShift = _state;
                         _shiftUpAt = DateTime.Now;
                         _pendingShiftFlip = _stateBeforeShift != null;
+                        _kick.Start();
                     }
                     _shiftUsedOtherKey = false;
                 }
@@ -541,6 +559,7 @@ namespace ImeCaretIndicator
         void ExitApp()
         {
             _poll.Stop();
+            _kick.Stop();
             _fade.Stop();
             if (_hook != IntPtr.Zero) { UnhookWindowsHookEx(_hook); _hook = IntPtr.Zero; }
             if (_mouseHook != IntPtr.Zero) { UnhookWindowsHookEx(_mouseHook); _mouseHook = IntPtr.Zero; }
