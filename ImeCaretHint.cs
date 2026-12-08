@@ -152,6 +152,19 @@ namespace ImeCaretHint
             // UIA is the reliable source in browsers/Electron; GTI for classic Win32 edits
             bool valid = TryCaret(tid, fg, wantShow, out caret);
 
+            // ImTip-compatible last resort: apps with an IME context but no caret API
+            // (WeChat/Qt, some Electron shells) show the hint at the pointer, but only
+            // when the input state actually changes - never on window switches.
+            if (!valid && changed && ImmGetDefaultIMEWnd(fg) != IntPtr.Zero)
+            {
+                POINT mp;
+                if (GetCursorPos(out mp))
+                {
+                    caret = new RECT(mp.X + 12, mp.Y, mp.X + 13, mp.Y + 18);
+                    valid = true;
+                }
+            }
+
             if (wantShow)
             {
                 if (valid) Show(caret);
@@ -496,6 +509,7 @@ namespace ImeCaretHint
         static extern IntPtr SendMessageTimeout(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
         [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint idThread);
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+        [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder name, int maxCount);
         [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int idHook, KbdHookProc lpfn, IntPtr hMod, uint threadId);
         [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
