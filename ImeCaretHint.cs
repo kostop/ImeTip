@@ -57,6 +57,10 @@ namespace ImeCaretHint
         DateTime _shownAt;
         IntPtr _hook = IntPtr.Zero;
         KbdHookProc _hookProc;
+        IntPtr _mouseHook = IntPtr.Zero;
+        MouseHookProc _mouseHookProc;
+        POINT _clickPoint;
+        DateTime _clickAt = DateTime.MinValue;
         DateTime _shiftDownAt;
         DateTime _shiftUpAt;
         bool _shiftUsedOtherKey;
@@ -82,6 +86,8 @@ namespace ImeCaretHint
 
             _hookProc = HandleHook;
             _hook = SetWindowsHookEx(13 /*WH_KEYBOARD_LL*/, _hookProc, GetModuleHandle(null), 0);
+            _mouseHookProc = HandleMouse;
+            _mouseHook = SetWindowsHookExMouse(14 /*WH_MOUSE_LL*/, _mouseHookProc, GetModuleHandle(null), 0);
 
             _fade.Interval = 16;
             _fade.Tick += FadeTick;
@@ -182,6 +188,26 @@ namespace ImeCaretHint
             {
                 // 2) UI Automation (browsers, Electron, WinUI)
                 if (TryCaretUia(out caret) && Plausible(caret) && InsideWindow(win, haveWin, caret)) return true;
+
+                // contenteditable / terminal: UIA only reports the whole box.
+                // Anchor to the last click into that text element instead of the mouse.
+                bool recentClick = (DateTime.Now - _clickAt).TotalSeconds < 8;
+                if (FocusedTextElement() && recentClick)
+                {
+                    var r = new RECT(_clickPoint.X, _clickPoint.Y - 2, _clickPoint.X + 1, _clickPoint.Y + 18);
+                    if (Plausible(r) && InsideWindow(win, haveWin, r)) { caret = r; return true; }
+                }
+                // Qt apps (WeChat) expose no text objects; anchor to a click in the input band at the bottom
+                if (recentClick && IsQtWindow(fg) && haveWin && (win.Bottom - win.Top) > 300)
+                {
+                    int band = win.Top + (int)((win.Bottom - win.Top) * 0.72);
+                    if (_clickPoint.Y >= band && _clickPoint.X >= win.Left && _clickPoint.X <= win.Right)
+                    {
+                        var r = new RECT(_clickPoint.X, _clickPoint.Y - 2, _clickPoint.X + 1, _clickPoint.Y + 18);
+                        caret = r;
+                        return true;
+                    }
+                }
                 // 3) MSAA caret object (legacy apps) - only as last resort for non-Chromium windows
                 // disabled: Chromium apps expose stale caret objects outside text inputs
             }
@@ -372,6 +398,42 @@ namespace ImeCaretHint
             return CallNextHookEx(_hook, nCode, wParam, lParam);
         }
 
+        IntPtr HandleMouse(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && wParam.ToInt32() == 0x0201 /*WM_LBUTTONDOWN*/)
+            {
+                var m = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
+                _clickPoint = m.pt;
+                _clickAt = DateTime.Now;
+            }
+            return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        }
+
+        static bool IsQtWindow(IntPtr hwnd)
+        {
+            var sb = new System.Text.StringBuilder(64);
+            GetClassName(hwnd, sb, sb.Capacity);
+            return sb.ToString().StartsWith("Qt", StringComparison.OrdinalIgnoreCase);
+        }
+
+        static bool FocusedTextElement()
+        {
+            try
+            {
+                var el = System.Windows.Automation.AutomationElement.FocusedElement;
+                if (el == null) return false;
+                var ct = el.Current.ControlType;
+                if (ct == System.Windows.Automation.ControlType.Edit ||
+                    ct == System.Windows.Automation.ControlType.Document ||
+                    ct == System.Windows.Automation.ControlType.Text ||
+                    ct == System.Windows.Automation.ControlType.ComboBox)
+                    return true;
+                object pat;
+                return el.TryGetCurrentPattern(System.Windows.Automation.TextPattern.Pattern, out pat);
+            }
+            catch { return false; }
+        }
+
         void Hide()
         {
             if (!_overlay.Visible) return;
@@ -438,6 +500,7 @@ namespace ImeCaretHint
             _poll.Stop();
             _fade.Stop();
             if (_hook != IntPtr.Zero) { UnhookWindowsHookEx(_hook); _hook = IntPtr.Zero; }
+            if (_mouseHook != IntPtr.Zero) { UnhookWindowsHookEx(_mouseHook); _mouseHook = IntPtr.Zero; }
             _overlay.Dispose();
             _tray.Visible = false;
             _tray.Dispose();
@@ -467,11 +530,16 @@ namespace ImeCaretHint
         static extern IntPtr SendMessageTimeout(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
         [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint idThread);
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder name, int maxCount);
         [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int idHook, KbdHookProc lpfn, IntPtr hMod, uint threadId);
+        [DllImport("user32.dll", EntryPoint = "SetWindowsHookExW")] static extern IntPtr SetWindowsHookExMouse(int idHook, MouseHookProc lpfn, IntPtr hMod, uint threadId);
         [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
         [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int nCode, IntPtr wParam, IntPtr lParam);
         delegate IntPtr KbdHookProc(int nCode, IntPtr wParam, IntPtr lParam);
+        delegate IntPtr MouseHookProc(int nCode, IntPtr wParam, IntPtr lParam);
+        [StructLayout(LayoutKind.Sequential)]
+        struct MSLLHOOKSTRUCT { public POINT pt; public uint mouseData; public uint flags; public uint time; public IntPtr extraInfo; }
         [StructLayout(LayoutKind.Sequential)]
         struct KBDLLHOOKSTRUCT { public uint vkCode; public uint scanCode; public uint flags; public uint time; public IntPtr extraInfo; }
         [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
