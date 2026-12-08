@@ -13,7 +13,7 @@ Windows 上的 macOS 风格中英文输入状态提示：在文本光标**右下
 ## 检测链路
 
 - 输入法状态：`ImmGetDefaultIMEWnd` + `WM_IME_CONTROL`（`IMC_GETOPENSTATUS` / `IMC_GETCONVERSIONMODE`）；对不上报状态的应用，用 Shift 短按推断一次切换
-- 光标位置：`GetGUIThreadInfo` 系统插入符 → UI Automation `TextPattern`（浏览器、Electron）→ 通过窗口与元素边界校验
+- 光标位置：`GetGUIThreadInfo` 系统插入符 → MSAA `OBJID_CARET`（Chromium/Electron）→ UI Automation `TextPattern`（含子树搜索）→ 窗口与元素边界校验；取不到真实插入符就不显示
 - 渲染：WPF 矢量绘制到 `RenderTargetBitmap`（预乘 alpha），`UpdateLayeredWindow` 合成
 
 ## 构建
@@ -28,7 +28,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 
 ## 已知限制
 
-- 微信聊天框（Qt 自绘、无 UIA/MSAA 文本接口）以及其他不向系统暴露插入符的自绘界面不会显示
+- 微信聊天框（Qt 自绘，MSAA/UIA 都不暴露插入符）不会显示；任何不向系统暴露插入符的自绘界面同理，这是“不猜位置”的代价
 - 管理员权限窗口之上不会绘制（普通权限进程的限制）
 - 非中文键盘布局统一显示 `英`
 
