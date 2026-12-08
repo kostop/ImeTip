@@ -4,7 +4,6 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Runtime.InteropServices;
 using System.Threading;
-using Accessibility;
 using System.Windows.Automation;
 using System.Windows.Automation.Text;
 using System.Windows.Forms;
@@ -56,7 +55,6 @@ namespace ImeCaretHint
         RECT _shownCaret;
         int _dpi = 96;
         DateTime _shownAt;
-        uint _inputAtShow;
         IntPtr _hook = IntPtr.Zero;
         KbdHookProc _hookProc;
         DateTime _shiftDownAt;
@@ -64,14 +62,7 @@ namespace ImeCaretHint
         bool _shiftUsedOtherKey;
         bool _pendingShiftFlip;
         string _stateBeforeShift;
-        readonly int _holdMs = ReadHoldMs();
-
-        static int ReadHoldMs()
-        {
-            int ms;
-            if (int.TryParse(Environment.GetEnvironmentVariable("IMECARETHINT_MS"), out ms) && ms > 0) return ms;
-            return 1200;
-        }
+        const int HoldMs = 1200;
 
         public HintApp()
         {
@@ -122,7 +113,7 @@ namespace ImeCaretHint
             IntPtr fg = GetForegroundWindow();
             if (fg == IntPtr.Zero) { Hide(); return; }
 
-            if (_overlay.Visible && (DateTime.Now - _shownAt).TotalMilliseconds > _holdMs) { Hide(); return; }
+            if (_overlay.Visible && (DateTime.Now - _shownAt).TotalMilliseconds > HoldMs) { Hide(); return; }
 
             uint pid;
             uint tid = GetWindowThreadProcessId(fg, out pid);
@@ -159,7 +150,6 @@ namespace ImeCaretHint
             RECT caret;
             // UIA is the reliable source in browsers/Electron; GTI for classic Win32 edits
             bool valid = TryCaret(tid, fg, wantShow, out caret);
-            Log(string.Format("fg={0:X} tid={1} dpi={2} want={3} valid={4} caret={5},{6},{7},{8}", fg.ToInt64(), tid, _dpi, wantShow, valid, caret.Left, caret.Top, caret.Right, caret.Bottom));
 
             if (wantShow)
             {
@@ -233,28 +223,6 @@ namespace ImeCaretHint
             return cx >= win.Left - 8 && cx <= win.Right + 8 && cy >= win.Top - 8 && cy <= win.Bottom + 8;
         }
 
-        static bool TryCaretMsaa(IntPtr hwnd, out RECT caret)
-        {
-            caret = new RECT();
-            try
-            {
-                Guid iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
-                object obj;
-                if (AccessibleObjectFromWindow(hwnd, unchecked((uint)-8) /*OBJID_CARET*/, ref iid, out obj) != 0 || obj == null) return false;
-                IAccessible acc = obj as IAccessible;
-                if (acc == null) return false;
-                int x, y, w, h;
-                acc.accLocation(out x, out y, out w, out h, 0);
-                if (w <= 0 || h <= 2) return false;
-                caret = new RECT(x, y, x + w, y + h);
-                return true;
-            }
-            catch { return false; }
-        }
-
-        [DllImport("oleacc.dll")]
-        static extern int AccessibleObjectFromWindow(IntPtr hwnd, uint id, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out object ppvObject);
-
         static bool Plausible(RECT r)
         {
             int w = r.Right - r.Left;
@@ -291,9 +259,11 @@ namespace ImeCaretHint
                                     bool textish = ct == System.Windows.Automation.ControlType.Edit
                                         || ct == System.Windows.Automation.ControlType.Document
                                         || ct == System.Windows.Automation.ControlType.Text;
+                                    // collapsed selection in editors often reports a thin caret line
+                                    bool caretLike = width <= 4 && height >= 4;
                                     System.Windows.Rect er = el.Current.BoundingRectangle;
                                     bool inside = er.IsEmpty || (left >= er.Left - 8 && top >= er.Top - 8 && left <= er.Right + 8 && top <= er.Bottom + 8);
-                                    if (textish && inside && width >= 0 && height >= 1)
+                                    if ((textish || caretLike) && inside && width >= 0 && height >= 1)
                                     {
                                         caret = new RECT((int)Math.Round(left), (int)Math.Round(top), (int)Math.Round(left + Math.Max(width, 1)), (int)Math.Round(top + height));
                                         return true;
@@ -338,7 +308,9 @@ namespace ImeCaretHint
         void Show(RECT caret)
         {
             int s = _dpi;
-            int w = Math.Max(16, s * 22 / 96);
+            bool caps = (GetKeyState(0x14) & 1) != 0;
+            string label = _state + (caps ? "A" : "");
+            int w = Math.Max(16, s * (label.Length > 1 ? 34 : 22) / 96);
             int h = Math.Max(16, s * 22 / 96);
             int x = caret.Right + Math.Max(3, s * 6 / 96);
             int y = caret.Bottom + Math.Max(3, s * 5 / 96);
@@ -360,7 +332,7 @@ namespace ImeCaretHint
             }
 
             bool fresh = !_overlay.Visible || _hiding;
-            _overlay.RenderAndPlace(_state, x, y, w, h, s, fresh ? (byte)0 : (byte)240);
+            _overlay.RenderAndPlace(label, x, y, w, h, s, fresh ? (byte)0 : (byte)240);
             if (fresh)
             {
                 _hiding = false;
@@ -368,15 +340,7 @@ namespace ImeCaretHint
             }
             _shownAt = DateTime.Now;
             _shownCaret = caret;
-            _inputAtShow = LastInputTick();
-            _tray.Text = "输入法：" + _state;
-        }
-
-        static readonly string LogPath = Environment.GetEnvironmentVariable("IMECARETHINT_LOG");
-        static void Log(string msg)
-        {
-            if (string.IsNullOrEmpty(LogPath)) return;
-            try { System.IO.File.AppendAllText(LogPath, DateTime.Now.ToString("HH:mm:ss.fff ") + msg + "\r\n"); } catch { }
+            _tray.Text = "输入法：" + label;
         }
 
         IntPtr HandleHook(int nCode, IntPtr wParam, IntPtr lParam)
@@ -441,14 +405,6 @@ namespace ImeCaretHint
             _overlay.SetAlpha((byte)Math.Max(0, Math.Min(255, a)));
         }
 
-        static uint LastInputTick()
-        {
-            var lii = new LASTINPUTINFO();
-            lii.cbSize = (uint)Marshal.SizeOf(lii);
-            GetLastInputInfo(ref lii);
-            return lii.dwTime;
-        }
-
         bool IsAutoStartOn()
         {
             using (var key = Registry.CurrentUser.OpenSubKey(RunKey))
@@ -500,8 +456,6 @@ namespace ImeCaretHint
             public RECT rcCaret;
         }
         [StructLayout(LayoutKind.Sequential)]
-        struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
-        [StructLayout(LayoutKind.Sequential)]
         struct MONITORINFO { public int cbSize; public RECT rcMonitor, rcWork; public int dwFlags; }
 
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
@@ -512,7 +466,6 @@ namespace ImeCaretHint
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         static extern IntPtr SendMessageTimeout(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
         [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint idThread);
-        [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
         [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int idHook, KbdHookProc lpfn, IntPtr hMod, uint threadId);
         [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
@@ -524,8 +477,7 @@ namespace ImeCaretHint
         [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
         [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint dpiX, out uint dpiY);
         [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
-        [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hWnd);
-        [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
+        [DllImport("user32.dll")] static extern short GetKeyState(int vk);
         [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
         [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO info);
     }
@@ -636,28 +588,6 @@ namespace ImeCaretHint
 
             UpdateLayered(_cacheX, _cacheY, totalW, totalH, bmp, _alpha);
             SetWindowPos(_hwnd, new IntPtr(-1), _cacheX, _cacheY, totalW, totalH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        }
-
-        static void Premultiply(Bitmap bmp)
-        {
-            var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
-            var data = bmp.LockBits(rect, System.Drawing.Imaging.ImageLockMode.ReadWrite, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-            try
-            {
-                unsafe
-                {
-                    byte* p = (byte*)data.Scan0;
-                    for (int i = 0; i < data.Stride * data.Height; i += 4)
-                    {
-                        byte a = p[i + 3];
-                        if (a == 255) continue;
-                        p[i] = (byte)(p[i] * a / 255);
-                        p[i + 1] = (byte)(p[i + 1] * a / 255);
-                        p[i + 2] = (byte)(p[i + 2] * a / 255);
-                    }
-                }
-            }
-            finally { bmp.UnlockBits(data); }
         }
 
         void UpdateLayered(int x, int y, int w, int h, Bitmap bmp, byte alpha)
