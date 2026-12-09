@@ -15,8 +15,14 @@ namespace ImeCaretIndicator
     static class Program
     {
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
+            bool diag = Environment.GetEnvironmentVariable("IMETIP_DIAG") == "1";
+            if (args != null)
+            {
+                foreach (var a in args)
+                    if (string.Equals(a, "--diag", StringComparison.OrdinalIgnoreCase)) diag = true;
+            }
             bool created;
             using (var mutex = new Mutex(true, "Local\\ImeCaretIndicator", out created))
             {
@@ -32,7 +38,7 @@ namespace ImeCaretIndicator
                 }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                using (var app = new HintApp()) Application.Run(app);
+                using (var app = new HintApp(diag)) Application.Run(app);
             }
         }
     }
@@ -45,7 +51,6 @@ namespace ImeCaretIndicator
         UiaSelection,
         UiaEmptyEdit,
         ImeCandidate,
-        IBeamClick,
         Pointer
     }
 
@@ -61,6 +66,7 @@ namespace ImeCaretIndicator
         readonly System.Windows.Forms.Timer _poll = new System.Windows.Forms.Timer();
         readonly System.Windows.Forms.Timer _fade = new System.Windows.Forms.Timer();
         readonly System.Windows.Forms.Timer _kick = new System.Windows.Forms.Timer();
+        readonly string _diagPath;
 
         readonly NotifyIcon _tray;
         readonly MenuItem _autoStartItem;
@@ -88,7 +94,7 @@ namespace ImeCaretIndicator
         bool _uiaMissReadOnly;
         bool _uiaMissNonEditable;
 
-        // Window-relative anchors (IME candidate window or I-Beam text click) for opaque self-drawn apps
+        // Window-relative REAL caret anchors (observed ONLY from real caret APIs or live IME candidate windows - NEVER mouse click coords)
         readonly Dictionary<IntPtr, WindowAnchor> _anchors = new Dictionary<IntPtr, WindowAnchor>();
 
         // Hooks & input state
@@ -105,6 +111,7 @@ namespace ImeCaretIndicator
         string _stateBeforeShift;
 
         bool _clickPending;
+        bool _clickReleased;
         bool _clickWasIBeam;
         IntPtr _clickRootHwnd;
         DateTime _clickAt = DateTime.MinValue;
@@ -112,6 +119,7 @@ namespace ImeCaretIndicator
         struct WindowAnchor
         {
             public int DxLeft;
+            public int MinDxLeft;    // Start-of-line X for the current vertical band (restored on Enter)
             public int DyEdge;
             public bool FromBottom;
             public int Height;
@@ -121,8 +129,11 @@ namespace ImeCaretIndicator
             public DateTime UpdatedAt;
         }
 
-        public HintApp()
+        public HintApp() : this(false) { }
+
+        public HintApp(bool diag)
         {
+            if (diag) _diagPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "ImeTip_diag.log");
             EnsureAutoStart();
 
             _autoStartItem = new MenuItem("开机启动", ToggleAutoStart);
@@ -170,10 +181,10 @@ namespace ImeCaretIndicator
                 using (var b = new SolidBrush(Color.FromArgb(34, 34, 36)))
                 using (var path = Overlay.Rounded(new Rectangle(1, 1, 30, 30), 8))
                     g.FillPath(b, path);
-                using (var f = new Font("Microsoft YaHei UI", 18f, GraphicsUnit.Pixel))
+                using (var f = new Font("Segoe UI", 21f, FontStyle.Bold, GraphicsUnit.Pixel))
                 using (var tb = new SolidBrush(Color.White))
                 using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-                    g.DrawString("中", f, tb, new RectangleF(0, 0, 32, 32), sf);
+                    g.DrawString("T", f, tb, new RectangleF(0, 1, 32, 31), sf);
                 IntPtr hIcon = bmp.GetHicon();
                 try
                 {
@@ -245,20 +256,25 @@ namespace ImeCaretIndicator
             bool focusChanged = fg != _focus;
 
             bool clickShow = false;
-            bool clickIBeam = false;
+            bool clickReleasedIBeam = false;
             if (_clickPending)
             {
                 double clickAge = (DateTime.Now - _clickAt).TotalMilliseconds;
-                if (_clickRootHwnd != IntPtr.Zero && _clickRootHwnd != fg && clickAge < 150)
+                if (_clickRootHwnd != IntPtr.Zero && _clickRootHwnd != fg && clickAge < 180)
                 {
                     // Clicked window is still becoming foreground; keep pending for the next tick
                 }
                 else
                 {
-                    clickShow = clickAge < 500;
-                    clickIBeam = clickShow && _clickWasIBeam && (_clickRootHwnd == IntPtr.Zero || _clickRootHwnd == fg);
+                    clickShow = clickAge < 600;
+                    clickReleasedIBeam = clickShow && _clickReleased && _clickWasIBeam &&
+                                         (_clickRootHwnd == IntPtr.Zero || _clickRootHwnd == fg);
                     _clickPending = false;
-                    _clickWasIBeam = false;
+                    if (_clickReleased)
+                    {
+                        _clickReleased = false;
+                        _clickWasIBeam = false;
+                    }
                 }
             }
 
@@ -290,14 +306,18 @@ namespace ImeCaretIndicator
                 bool valid = TryDirectCaret(tid, fg, hwndFocus, haveGti, gti, winRect, haveWin,
                     out caret, out source, out readonlyDoc, out nonEditableControl);
 
+                if (valid && haveWin && (source == CaretSource.GuiInfo || source == CaretSource.MsaaCaret))
+                {
+                    SaveWindowAnchor(fg, winRect, caret, source);
+                }
+
                 if (!valid && !readonlyDoc && !nonEditableControl)
                 {
-                    // Fallback for opaque self-drawn apps (WeChat 4.2 Qt, custom canvases, etc.)
-                    // that hide both Win32 caret and accessibility trees:
-                    // - On Shift / Caps switch: prefer live candidate window -> saved window-relative anchor -> pointer (only if never anchored yet)
-                    // - On first I-Beam click into a text field: immediately anchor to that click point
-                    bool allowAnchor = stateChanged || capsChanged || clickIBeam;
-                    if (allowAnchor)
+                    // Fallback for opaque self-drawn apps that expose no caret API while empty:
+                    // NEVER use mouse click coordinates as a caret anchor; ONLY use previously observed
+                    // real caret / live IME candidate positions for this window.
+                    bool allowSavedAnchor = stateChanged || capsChanged || clickReleasedIBeam;
+                    if (allowSavedAnchor)
                     {
                         if (haveLiveCand)
                         {
@@ -323,6 +343,12 @@ namespace ImeCaretIndicator
                     }
                 }
 
+                if (_diagPath != null)
+                {
+                    LogDiag(fg, gti, haveGti, stateChanged, capsChanged, focusChanged, clickShow, clickReleasedIBeam,
+                        readonlyDoc, nonEditableControl, valid, source, caret);
+                }
+
                 if (valid) Show(caret, source);
                 else Hide();
                 return;
@@ -335,7 +361,12 @@ namespace ImeCaretIndicator
                 CaretSource movedSource;
                 if (TryFollowCaret(tid, fg, hwndFocus, haveGti, gti, winRect, haveWin, haveLiveCand, liveCandCaret, out movedCaret, out movedSource))
                 {
-                    if (Math.Abs(movedCaret.Left - _shownCaret.Left) > 2 || Math.Abs(movedCaret.Top - _shownCaret.Top) > 2)
+                    if (haveWin && (movedSource == CaretSource.GuiInfo || movedSource == CaretSource.MsaaCaret))
+                        SaveWindowAnchor(fg, winRect, movedCaret, movedSource);
+
+                    if (movedSource != _shownSource ||
+                        Math.Abs(movedCaret.Left - _shownCaret.Left) > 2 ||
+                        Math.Abs(movedCaret.Top - _shownCaret.Top) > 2)
                     {
                         Show(movedCaret, movedSource);
                     }
@@ -448,7 +479,7 @@ namespace ImeCaretIndicator
                 return TryCaretMsaa(hwndFocus, fg, out caret) && InsideWindow(winRect, haveWin, caret);
             }
 
-            if (_shownSource == CaretSource.UiaSelection || _shownSource == CaretSource.UiaEmptyEdit)
+            if (_shownSource == CaretSource.UiaSelection)
             {
                 if (_uia.TryTrackFocused(out caret) && Native.InVirtualScreen(caret.Left, caret.Top) && InsideWindow(winRect, haveWin, caret))
                 {
@@ -458,7 +489,30 @@ namespace ImeCaretIndicator
                 return false;
             }
 
-            // For opaque apps (IBeamClick / ImeCandidate / Pointer), live candidate window seamlessly tracks typing!
+            // For fallback sources (ImeCandidate / Pointer / UiaEmptyEdit), always check if a real
+            // system/MSAA caret has appeared (e.g. Qt 5.15 creating its 2x2 caret on mouse-up or typing).
+            if (haveGti && TrySystemCaret(gti, out caret) && InsideWindow(winRect, haveWin, caret))
+            {
+                _lastGuiFocus = hwndFocus;
+                _lastGuiCaret = caret;
+                _hasLastGui = true;
+                source = CaretSource.GuiInfo;
+                return true;
+            }
+            if (TryCaretMsaa(hwndFocus, fg, out caret) && InsideWindow(winRect, haveWin, caret))
+            {
+                source = CaretSource.MsaaCaret;
+                return true;
+            }
+            if (_shownSource == CaretSource.UiaEmptyEdit)
+            {
+                if (_uia.TryTrackFocused(out caret) && Native.InVirtualScreen(caret.Left, caret.Top) && InsideWindow(winRect, haveWin, caret))
+                {
+                    source = CaretSource.UiaSelection;
+                    return true;
+                }
+            }
+
             if (haveLiveCand && InsideWindow(winRect, haveWin, liveCandCaret))
             {
                 caret = liveCandCaret;
@@ -476,9 +530,8 @@ namespace ImeCaretIndicator
             if (hwnd == IntPtr.Zero) return false;
             RECT rc = gti.rcCaret;
             if (rc.Right < rc.Left || rc.Bottom < rc.Top) return false;
-            bool real = (rc.Right > rc.Left) || (rc.Bottom > rc.Top);
-            if (!real) return false;
-            // Filter Tk / self-managed placeholder 1x1 caret at client (0,0)
+            // Filter Tk / self-managed placeholder (0,0) 0x0 or 1x1 caret,
+            // while preserving valid 0x0 / 2x2 real carets (e.g. Qt 5.15 QWindowsInputContext)
             if (rc.Left == 0 && rc.Top == 0 && (rc.Right - rc.Left) <= 1 && (rc.Bottom - rc.Top) <= 1) return false;
 
             POINT pt;
@@ -533,8 +586,15 @@ namespace ImeCaretIndicator
 
                 int x, y, w, h;
                 acc.accLocation(out x, out y, out w, out h, 0);
-                if (w < 0 || h < 4 || h > 180 || (w == 0 && h == 0)) return false;
+                if (w < 0 || h < 0 || h > 180 || (w == 0 && h == 0)) return false;
                 if (x == 0 && y == 0) return false;
+
+                // Normalize small bitmap carets (e.g. Qt 5.15's 2x2 transparent caret) to line height
+                if (h < 8)
+                {
+                    int fontH = Native.GetFontHeight(hwnd);
+                    h = fontH >= 8 ? fontH : Math.Max(16, Native.GetWindowMonitorDpi(hwnd) * 18 / 96);
+                }
 
                 int right = x + Math.Max(1, w);
                 if (!Native.InVirtualScreen(right, y)) return false;
@@ -562,13 +622,23 @@ namespace ImeCaretIndicator
             int winH = win.Bottom - win.Top;
             if (winW < 80 || winH < 80) return;
 
+            int dxLeft = caret.Left - win.Left;
             int midY = (win.Top + win.Bottom) / 2;
             bool fromBottom = caret.Bottom > midY;
+            int dyEdge = fromBottom ? (win.Bottom - caret.Bottom) : (caret.Top - win.Top);
+
+            int minDxLeft = dxLeft;
+            WindowAnchor prev;
+            if (_anchors.TryGetValue(hwnd, out prev) && prev.FromBottom == fromBottom && Math.Abs(prev.DyEdge - dyEdge) < 90)
+            {
+                minDxLeft = Math.Min(prev.MinDxLeft, dxLeft);
+            }
 
             var anchor = new WindowAnchor
             {
-                DxLeft = caret.Left - win.Left,
-                DyEdge = fromBottom ? (win.Bottom - caret.Bottom) : (caret.Top - win.Top),
+                DxLeft = dxLeft,
+                MinDxLeft = minDxLeft,
+                DyEdge = dyEdge,
                 FromBottom = fromBottom,
                 Height = Math.Max(14, Math.Min(64, caret.Bottom - caret.Top)),
                 WinW = winW,
@@ -591,6 +661,31 @@ namespace ImeCaretIndicator
                 foreach (var k in dead) _anchors.Remove(k);
                 if (_anchors.Count > 24 && oldest != IntPtr.Zero) _anchors.Remove(oldest);
             }
+        }
+
+        void ResetAnchorToLineStart(IntPtr hwnd)
+        {
+            WindowAnchor a;
+            if (hwnd == IntPtr.Zero || !_anchors.TryGetValue(hwnd, out a)) return;
+            a.DxLeft = a.MinDxLeft;
+            _anchors[hwnd] = a;
+        }
+
+        void LogDiag(IntPtr fg, GUITHREADINFO gti, bool haveGti, bool stateChanged, bool capsChanged,
+            bool focusChanged, bool clickShow, bool clickReleasedIBeam, bool roDoc, bool nonEdit,
+            bool valid, CaretSource source, RECT caret)
+        {
+            try
+            {
+                string line = string.Format(
+                    "{0:HH:mm:ss.fff} fg=0x{1:X} cls={2} trig=[st={3} cap={4} foc={5} clk={6} ib={7}] gti=(ok={8} ch=0x{9:X} rc={10},{11},{12},{13}) uia=(ro={14} ne={15}) -> valid={16} src={17} caret={18},{19},{20},{21}\r\n",
+                    DateTime.Now, fg.ToInt64(), Native.GetWindowClassName(fg),
+                    stateChanged ? 1 : 0, capsChanged ? 1 : 0, focusChanged ? 1 : 0, clickShow ? 1 : 0, clickReleasedIBeam ? 1 : 0,
+                    haveGti ? 1 : 0, gti.hwndCaret.ToInt64(), gti.rcCaret.Left, gti.rcCaret.Top, gti.rcCaret.Right, gti.rcCaret.Bottom,
+                    roDoc ? 1 : 0, nonEdit ? 1 : 0, valid ? 1 : 0, source, caret.Left, caret.Top, caret.Right, caret.Bottom);
+                System.IO.File.AppendAllText(_diagPath, line);
+            }
+            catch { }
         }
 
         bool TryGetWindowAnchor(IntPtr hwnd, RECT win, out RECT caret, out CaretSource source)
@@ -697,6 +792,11 @@ namespace ImeCaretIndicator
                         {
                             KickPoll(16);
                         }
+                        else if (vk == 0x0D /*VK_RETURN*/)
+                        {
+                            // Submitting a chat message / starting a new line moves caret back to line start
+                            ResetAnchorToLineStart(_focus);
+                        }
                         else if (vk == 0x20 /*VK_SPACE*/)
                         {
                             bool ctrl = (Native.GetAsyncKeyState(0x11) & 0x8000) != 0;
@@ -741,32 +841,36 @@ namespace ImeCaretIndicator
 
         IntPtr HandleMouse(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode >= 0 && wParam.ToInt32() == 0x0201 /*WM_LBUTTONDOWN*/)
+            if (nCode >= 0)
             {
-                var m = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
-                IntPtr under = Native.WindowFromPoint(m.pt);
-                IntPtr root = under != IntPtr.Zero ? Native.GetAncestor(under, 2 /*GA_ROOT*/) : IntPtr.Zero;
-                if (root == IntPtr.Zero) root = under;
-
-                bool isIBeam = Native.IsIBeamCursor();
-                _clickPending = true;
-                _clickWasIBeam = isIBeam;
-                _clickRootHwnd = root;
-                _clickAt = DateTime.Now;
-
-                if (isIBeam && root != IntPtr.Zero)
+                int msg = wParam.ToInt32();
+                if (msg == 0x0201 /*WM_LBUTTONDOWN*/ || msg == 0x0202 /*WM_LBUTTONUP*/)
                 {
-                    RECT wr;
-                    if (Native.GetWindowRect(root, out wr))
+                    var m = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
+                    IntPtr under = Native.WindowFromPoint(m.pt);
+                    IntPtr root = under != IntPtr.Zero ? Native.GetAncestor(under, 2 /*GA_ROOT*/) : IntPtr.Zero;
+                    if (root == IntPtr.Zero) root = under;
+
+                    bool isIBeam = Native.IsIBeamCursor();
+                    _clickPending = true;
+                    _clickRootHwnd = root;
+                    _clickAt = DateTime.Now;
+
+                    if (msg == 0x0201)
                     {
-                        int dpi = Native.GetWindowMonitorDpi(root);
-                        int lineH = Math.Max(16, dpi * 18 / 96);
-                        var clickCaret = new RECT(m.pt.X, m.pt.Y - lineH / 2, m.pt.X + 1, m.pt.Y + lineH / 2);
-                        SaveWindowAnchor(root, wr, clickCaret, CaretSource.IBeamClick);
+                        _clickReleased = false;
+                        _clickWasIBeam = isIBeam;
+                        // Immediate check for controls that move their real caret on mousedown (Win32/Chromium/WT)
+                        KickPoll(30);
+                    }
+                    else
+                    {
+                        _clickReleased = true;
+                        _clickWasIBeam = _clickWasIBeam || isIBeam;
+                        // Re-check after mouse-up so Qt 5.15 RequestSoftwareInputPanel (CreateCaret/SetCaretPos) has fired
+                        KickPoll(40);
                     }
                 }
-
-                KickPoll(25);
             }
             return Native.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
         }

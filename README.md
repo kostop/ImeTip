@@ -16,12 +16,11 @@ Windows 上的 macOS 风格中英文输入状态提示：在文本光标**右下
 
 不针对特定应用硬编码类名或窗口比例，按统一分层策略从精确到兜底逐级取位：
 
-1. **系统插入符（`GetGUIThreadInfo`）**：覆盖记事本、WinForms、RichEdit、Scintilla、经典控制台等；支持混合 DPI 多屏物理坐标换算、虚拟屏幕边界校验与选中文本时的位置保持
-2. **MSAA 插入符（`OBJID_CARET`）**：覆盖 Chrome、Edge、VS Code、Electron 等应用；校验 `STATE_SYSTEM_INVISIBLE` 过滤失焦残留
+1. **系统插入符（`GetGUIThreadInfo`）**：覆盖记事本、WinForms、RichEdit、Scintilla、经典控制台以及 Qt 5 `QWindowsInputContext` 在鼠标松开后创建的 2×2 隐形插入符；支持混合 DPI 多屏物理坐标换算、虚拟屏幕边界校验与选中文本时的位置保持
+2. **MSAA 插入符（`OBJID_CARET`）**：覆盖 Chrome、Edge、VS Code、Electron 与小尺寸位图插入符；校验 `STATE_SYSTEM_INVISIBLE` 过滤失焦残留
 3. **原生 UIA 3.0 COM（`CUIAutomation8`，250ms 事务超时）**：优先 `TextPattern2::GetCaretRange`，回退 `TextPattern::GetSelection` + 标准单字符扩格（`ExpandToEnclosingUnit(Character)` + `CompareEndpoints` 方向判定）与行尾向前回退 1 字符，并辅以可编辑空输入框定位与只读 `Document` 黑名单拦截——原生覆盖 **Windows Terminal（含 OMP 等 TUI）**、WinUI 3、Word、WPF、Listary 及开放无障碍树的应用
-4. **实时候选窗跟踪（`EVENT_OBJECT_SHOW`）**：在打字过程中持续观察微信输入法、微软拼音、搜狗、小狼毫等输入法候选窗（自动过滤阴影/装饰窗），换算实时插入符位置并以窗口相对坐标持久化锚定
-5. **通用 I 型文本指针点击锚定（`IDC_IBEAM`）**：对默认隐藏无障碍树的自绘应用（如微信 4.x、自定义 Qt/Skia 界面等），在鼠标呈文本 I 型指针点击输入框时记录窗口相对锚点（按上下半区自动贴顶/贴底，随窗口移动与缩放自适应）；后续移开鼠标再按 Shift / Caps Lock 仍贴在输入框，不会乱吸到鼠标指针
-6. **指针最后兜底**：仅在完全未建立任何锚点的 IME 窗口内发生状态切换时生效
+4. **真实光标 / 实时候选窗窗口锚定（`EVENT_OBJECT_SHOW`）**：持续观察真实插入符与微信输入法、微软拼音、搜狗、小狼毫等输入法候选窗（自动过滤阴影/装饰窗），按窗口相对坐标持久化锚定（按上下半区自动贴顶/贴底、按回车回到行首），**绝不用鼠标点击坐标伪造光标位置**
+5. **指针最后兜底**：仅在完全未观测到任何真实光标或候选窗的 IME 窗口内切换状态时生效
 
 - **输入法状态**：`GetKeyboardLayout` 判断中文布局，优先对焦点子控件调用 `ImmGetDefaultIMEWnd` + `WM_IME_CONTROL`（保留 `IMC_GETOPENSTATUS` 检查规避微信 CUAS 假镜像，并过滤切换瞬间的非法脏位），对延迟上报状态的场景配合 Shift 短按防抖推断
 - **渲染**：WPF 矢量绘制到 `RenderTargetBitmap`（预乘 alpha）并缓存同状态位图，`UpdateLayeredWindow` 零抢焦点合成
@@ -45,7 +44,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 ## 已知限制
 
 - 管理员权限窗口之上不会绘制（普通权限进程的 UIPI 限制）
-- 默认关闭无障碍树的自绘应用（如微信 4.2）在不做进程注入的前提下，空输入框首次定位依赖 I 型指针点击锚点，输入中文后自动切换为实时候选窗精准跟随
+- 默认关闭无障碍树的自绘应用（如微信 4.2）在不做进程注入的前提下，优先读取其鼠标松开后创建的系统插入符；若应用未创建插入符，则在首次输入后锁定真实候选窗锚点，不跟随鼠标点击位置乱跳
 - 非中文键盘布局统一显示 `英`（开启 Caps Lock 时显示 `大`）
 
 ## 致谢
