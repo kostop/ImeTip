@@ -206,6 +206,8 @@ namespace ImeCaretIndicator
         int _earliestRunTick;
         bool _pendingClickIBeam;
         IntPtr _pendingClickRoot;
+        POINT _pendingClickPos;
+        bool _hasPendingClickPos;
         int _shiftTapTick;
         long _diagShiftStart;
         IntPtr _pendingCandHwnd;
@@ -218,6 +220,7 @@ namespace ImeCaretIndicator
         readonly string _diagPath;
         readonly CandidateTracker _candidates = new CandidateTracker();
         readonly Dictionary<IntPtr, WindowAnchor> _anchors = new Dictionary<IntPtr, WindowAnchor>();
+        readonly Dictionary<IntPtr, ClickHint> _clickHints = new Dictionary<IntPtr, ClickHint>();
         UiaCaret _uia;
         bool _uiaInitAttempted;
         string _state;
@@ -252,6 +255,14 @@ namespace ImeCaretIndicator
             public int Height;
             public int Dpi;
             public CaretSource Source;
+            public int UpdatedTick;
+        }
+
+        struct ClickHint
+        {
+            public int DyEdge;
+            public bool FromBottom;
+            public int Dpi;
             public int UpdatedTick;
         }
 
@@ -333,13 +344,16 @@ namespace ImeCaretIndicator
             {
                 if (idObject == 0 || idObject == -4 /*OBJID_CLIENT*/ || idChild != 0)
                 {
-                    if (IsIBeamCursorFast())
+                    POINT pos;
+                    if (IsIBeamCursorFast(out pos))
                     {
                         IntPtr root = Native.GetAncestor(hwnd, 2 /*GA_ROOT*/);
                         lock (_sigLock)
                         {
                             _pendingClickIBeam = true;
                             _pendingClickRoot = root != IntPtr.Zero ? root : hwnd;
+                            _pendingClickPos = pos;
+                            _hasPendingClickPos = true;
                         }
                     }
                     SignalWorker(WakeReason.Focus, 15);
@@ -349,7 +363,8 @@ namespace ImeCaretIndicator
 
             if (evt == 0x0008 /*EVENT_SYSTEM_CAPTURESTART*/ || evt == 0x0009 /*EVENT_SYSTEM_CAPTUREEND*/)
             {
-                bool ibeam = IsIBeamCursorFast();
+                POINT pos;
+                bool ibeam = IsIBeamCursorFast(out pos);
                 bool isUp = (evt == 0x0009);
                 // Ignore clicks with non-IBeam cursor unless releasing capture over an already tracked I-Beam click
                 if (!ibeam && !isUp) return;
@@ -369,6 +384,11 @@ namespace ImeCaretIndicator
                         _pendingClickIBeam = true;
                     }
                     _pendingClickRoot = root;
+                    if (ibeam)
+                    {
+                        _pendingClickPos = pos;
+                        _hasPendingClickPos = true;
+                    }
                 }
                 SignalWorker(isUp ? WakeReason.ClickUp : WakeReason.ClickDown, isUp ? 35 : 25);
                 return;
@@ -396,11 +416,13 @@ namespace ImeCaretIndicator
             }
         }
 
-        bool IsIBeamCursorFast()
+        bool IsIBeamCursorFast(out POINT pos)
         {
+            pos = new POINT();
             if (_ibeamCursor == IntPtr.Zero) return false;
             var ci = new CURSORINFO { cbSize = Marshal.SizeOf(typeof(CURSORINFO)) };
             if (!Native.GetCursorInfo(ref ci)) return false;
+            pos = ci.ptScreenPos;
             return (ci.flags & 1 /*CURSOR_SHOWING*/) != 0 && ci.hCursor == _ibeamCursor;
         }
 
@@ -602,6 +624,8 @@ namespace ImeCaretIndicator
                     WakeReason reasons;
                     bool clickIBeam;
                     IntPtr clickRoot;
+                    POINT clickPos;
+                    bool hasClickPos;
                     int shiftTapTick;
                     IntPtr candHwnd;
 
@@ -616,6 +640,9 @@ namespace ImeCaretIndicator
                             _pendingReasons = WakeReason.None;
                         clickIBeam = _pendingClickIBeam;
                         clickRoot = _pendingClickRoot;
+                        clickPos = _pendingClickPos;
+                        hasClickPos = _hasPendingClickPos;
+                        _hasPendingClickPos = false;
                         shiftTapTick = _shiftTapTick;
                         candHwnd = (reasons & WakeReason.CandidateShow) != 0 ? _pendingCandHwnd : IntPtr.Zero;
                         if (reasons != WakeReason.None)
@@ -627,7 +654,7 @@ namespace ImeCaretIndicator
                         }
                     }
 
-                    ProcessWorkerTick(reasons, clickIBeam, clickRoot, shiftTapTick, candHwnd);
+                    ProcessWorkerTick(reasons, clickIBeam, clickRoot, clickPos, hasClickPos, shiftTapTick, candHwnd);
                 }
             }
             catch
@@ -683,9 +710,18 @@ namespace ImeCaretIndicator
             return current;
         }
 
-        void ProcessWorkerTick(WakeReason reasons, bool clickIBeam, IntPtr clickRoot, int shiftTapTick, IntPtr candHwnd)
+        void ProcessWorkerTick(WakeReason reasons, bool clickIBeam, IntPtr clickRoot, POINT clickPos, bool hasClickPos, int shiftTapTick, IntPtr candHwnd)
         {
             int now = Environment.TickCount;
+
+            if (hasClickPos && clickRoot != IntPtr.Zero)
+            {
+                RECT clickWin;
+                if (Native.GetWindowRect(clickRoot, out clickWin))
+                {
+                    SaveClickHint(clickRoot, clickWin, Native.GetWindowMonitorDpi(clickRoot), clickPos, now);
+                }
+            }
 
             if (candHwnd != IntPtr.Zero)
                 _candidates.Remember(candHwnd);
@@ -731,10 +767,20 @@ namespace ImeCaretIndicator
             RECT winRect;
             bool haveWin = Native.GetWindowRect(fg, out winRect);
 
+            // Check fast system caret first so an approximate candidate box cannot overwrite a real caret anchor.
+            RECT sysCaret = new RECT();
+            bool haveSysCaret = haveGti && TrySystemCaret(gti, out sysCaret) && InsideWindow(winRect, haveWin, sysCaret);
+            if (haveSysCaret && haveWin)
+            {
+                SaveWindowAnchor(fg, winRect, dpi, sysCaret, CaretSource.GuiInfo);
+            }
+
             // Fast O(1) check against event-discovered candidate HWNDs (zero EnumWindows)
+            int hintY = 0;
+            bool hasHintY = haveWin && TryGetCandidateHintY(fg, winRect, dpi, out hintY);
             RECT liveCandCaret;
-            bool haveLiveCand = _candidates.TryGetLiveCaret(winRect, haveWin, dpi, out liveCandCaret);
-            if (haveLiveCand && haveWin)
+            bool haveLiveCand = _candidates.TryGetLiveCaret(winRect, haveWin, dpi, hasHintY, hintY, out liveCandCaret);
+            if (haveLiveCand && haveWin && !haveSysCaret)
             {
                 SaveWindowAnchor(fg, winRect, dpi, liveCandCaret, CaretSource.ImeCandidate);
             }
@@ -1151,14 +1197,25 @@ namespace ImeCaretIndicator
             int winH = win.Bottom - win.Top;
             if (winW < 80 || winH < 80) return;
 
+            int now = Environment.TickCount;
+            WindowAnchor prev;
+            bool hasPrev = _anchors.TryGetValue(hwnd, out prev);
+            // Keep a recent direct caret anchor intact instead of letting an approximate
+            // IME candidate window overwrite it while typing.
+            if (source == CaretSource.ImeCandidate && hasPrev &&
+                prev.Source != CaretSource.ImeCandidate && prev.Source != CaretSource.Pointer &&
+                unchecked(now - prev.UpdatedTick) < 15000)
+            {
+                return;
+            }
+
             int dxLeft = caret.Left - win.Left;
             int midY = (win.Top + win.Bottom) / 2;
             bool fromBottom = caret.Bottom > midY;
             int dyEdge = fromBottom ? (win.Bottom - caret.Bottom) : (caret.Top - win.Top);
 
             int minDxLeft = dxLeft;
-            WindowAnchor prev;
-            if (_anchors.TryGetValue(hwnd, out prev) && prev.Dpi == dpi &&
+            if (hasPrev && prev.Dpi == dpi &&
                 prev.FromBottom == fromBottom && Math.Abs(prev.DyEdge - dyEdge) < 90)
             {
                 minDxLeft = Math.Min(prev.MinDxLeft, dxLeft);
@@ -1173,7 +1230,7 @@ namespace ImeCaretIndicator
                 Height = Math.Max(14, Math.Min(64, caret.Bottom - caret.Top)),
                 Dpi = dpi,
                 Source = source,
-                UpdatedTick = Environment.TickCount
+                UpdatedTick = now
             };
             _anchors[hwnd] = anchor;
 
@@ -1182,7 +1239,6 @@ namespace ImeCaretIndicator
                 var dead = new List<IntPtr>();
                 IntPtr oldest = IntPtr.Zero;
                 int oldestAge = -1;
-                int now = Environment.TickCount;
                 foreach (var kv in _anchors)
                 {
                     if (!Native.IsWindow(kv.Key)) dead.Add(kv.Key);
@@ -1203,6 +1259,89 @@ namespace ImeCaretIndicator
             if (hwnd == IntPtr.Zero || !_anchors.TryGetValue(hwnd, out a)) return;
             a.DxLeft = a.MinDxLeft;
             _anchors[hwnd] = a;
+        }
+
+        void SaveClickHint(IntPtr hwnd, RECT win, int dpi, POINT pt, int now)
+        {
+            int winW = win.Right - win.Left;
+            int winH = win.Bottom - win.Top;
+            if (winW < 80 || winH < 80) return;
+            if (pt.X < win.Left - 16 || pt.X > win.Right + 16 || pt.Y < win.Top - 16 || pt.Y > win.Bottom + 16)
+                return;
+
+            int midY = (win.Top + win.Bottom) / 2;
+            bool fromBottom = pt.Y > midY;
+            int dyEdge = fromBottom ? (win.Bottom - pt.Y) : (pt.Y - win.Top);
+            _clickHints[hwnd] = new ClickHint
+            {
+                DyEdge = dyEdge,
+                FromBottom = fromBottom,
+                Dpi = dpi > 0 ? dpi : 96,
+                UpdatedTick = now
+            };
+
+            if (_clickHints.Count > 24)
+            {
+                var dead = new List<IntPtr>();
+                IntPtr oldest = IntPtr.Zero;
+                int oldestAge = -1;
+                foreach (var kv in _clickHints)
+                {
+                    if (!Native.IsWindow(kv.Key)) dead.Add(kv.Key);
+                    else
+                    {
+                        int age = unchecked(now - kv.Value.UpdatedTick);
+                        if (age > oldestAge) { oldestAge = age; oldest = kv.Key; }
+                    }
+                }
+                for (int i = 0; i < dead.Count; i++) _clickHints.Remove(dead[i]);
+                if (_clickHints.Count > 24 && oldest != IntPtr.Zero) _clickHints.Remove(oldest);
+            }
+        }
+
+        bool TryGetCandidateHintY(IntPtr hwnd, RECT win, int dpi, out int hintY)
+        {
+            hintY = 0;
+            bool haveClick = false;
+            int clickY = 0, clickTick = 0;
+            ClickHint ch;
+            if (_clickHints.TryGetValue(hwnd, out ch) && ch.Dpi > 0)
+            {
+                double scale = (double)dpi / ch.Dpi;
+                int dy = (int)Math.Round(ch.DyEdge * scale);
+                int y = ch.FromBottom ? (win.Bottom - dy) : (win.Top + dy);
+                if (y >= win.Top - 16 && y <= win.Bottom + 16)
+                {
+                    haveClick = true;
+                    clickY = y;
+                    clickTick = ch.UpdatedTick;
+                }
+            }
+
+            bool haveAnchor = false;
+            int anchorY = 0, anchorTick = 0;
+            bool anchorDirect = false;
+            WindowAnchor a;
+            RECT anchorCaret;
+            CaretSource anchorSrc;
+            if (_anchors.TryGetValue(hwnd, out a) && TryGetWindowAnchor(hwnd, win, dpi, out anchorCaret, out anchorSrc))
+            {
+                haveAnchor = true;
+                anchorY = anchorCaret.Bottom;
+                anchorTick = a.UpdatedTick;
+                anchorDirect = anchorSrc != CaretSource.ImeCandidate && anchorSrc != CaretSource.Pointer;
+            }
+
+            if (haveClick && haveAnchor)
+            {
+                int diff = unchecked(clickTick - anchorTick);
+                if (anchorDirect && diff <= 200) { hintY = anchorY; return true; }
+                hintY = diff >= 0 ? clickY : anchorY;
+                return true;
+            }
+            if (haveClick) { hintY = clickY; return true; }
+            if (haveAnchor) { hintY = anchorY; return true; }
+            return false;
         }
 
         bool TryGetWindowAnchor(IntPtr hwnd, RECT win, int dpi, out RECT caret, out CaretSource source)
@@ -1516,36 +1655,54 @@ namespace ImeCaretIndicator
     /// </summary>
     sealed class CandidateTracker
     {
-        readonly List<IntPtr> _known = new List<IntPtr>(8);
+        struct KnownCandidate
+        {
+            public IntPtr Hwnd;
+            public bool IsWeType;
+        }
+
+        readonly List<KnownCandidate> _known = new List<KnownCandidate>(8);
 
         public bool HasKnown { get { return _known.Count > 0; } }
 
         public void Remember(IntPtr hwnd)
         {
-            if (hwnd == IntPtr.Zero || _known.Contains(hwnd)) return;
-            _known.Add(hwnd);
+            if (hwnd == IntPtr.Zero) return;
+            for (int i = 0; i < _known.Count; i++)
+            {
+                if (_known[i].Hwnd == hwnd) return;
+            }
+            string cls = Native.GetWindowClassName(hwnd);
+            bool isWeType = cls.StartsWith("WeType.", StringComparison.OrdinalIgnoreCase);
+            _known.Add(new KnownCandidate { Hwnd = hwnd, IsWeType = isWeType });
             if (_known.Count > 16) _known.RemoveAt(0);
         }
 
-        public bool TryGetLiveCaret(RECT fgRect, bool haveFgRect, int dpi, out RECT caret)
+        public bool TryGetLiveCaret(RECT fgRect, bool haveFgRect, int dpi, bool hasHintY, int hintY, out RECT caret)
         {
             caret = new RECT();
             for (int i = _known.Count - 1; i >= 0; i--)
             {
-                IntPtr h = _known[i];
-                if (!Native.IsWindow(h)) { _known.RemoveAt(i); continue; }
+                KnownCandidate item = _known[i];
+                if (!Native.IsWindow(item.Hwnd)) { _known.RemoveAt(i); continue; }
                 RECT r;
-                if (TryValidateCandidateWindow(h, fgRect, haveFgRect, out r))
+                if (TryValidateCandidateWindow(item.Hwnd, fgRect, haveFgRect, dpi, out r))
                 {
-                    int candidateDpi = Native.GetPointMonitorDpi(r.Left, r.Top, dpi);
-                    caret = CaretFromCandidateRect(r, fgRect, haveFgRect, candidateDpi);
+                    var center = new POINT(
+                        r.Left + Math.Max(0, r.Right - r.Left - 1) / 2,
+                        r.Top + Math.Max(0, r.Bottom - r.Top - 1) / 2);
+                    IntPtr mon = Native.MonitorFromPoint(center, 2 /*MONITOR_DEFAULTTONEAREST*/);
+                    var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+                    bool haveWork = mon != IntPtr.Zero && Native.GetMonitorInfo(mon, ref mi);
+                    int candidateDpi = mon != IntPtr.Zero ? Native.GetMonitorDpi(mon, dpi) : dpi;
+                    caret = CaretFromCandidateRect(r, item.IsWeType, fgRect, haveFgRect, mi.rcWork, haveWork, candidateDpi, hasHintY, hintY);
                     return true;
                 }
             }
             return false;
         }
 
-        static bool TryValidateCandidateWindow(IntPtr hwnd, RECT fgRect, bool haveFgRect, out RECT rect)
+        static bool TryValidateCandidateWindow(IntPtr hwnd, RECT fgRect, bool haveFgRect, int dpi, out RECT rect)
         {
             rect = new RECT();
             if (!Native.IsWindowVisible(hwnd)) return false;
@@ -1554,31 +1711,110 @@ namespace ImeCaretIndicator
 
             int w = rect.Right - rect.Left;
             int h = rect.Bottom - rect.Top;
-            if (w < 40 || w > 1400 || h < 18 || h > 360) return false;
+            int maxW = Math.Max(1400, dpi * 1200 / 96);
+            int maxH = Math.Max(360, dpi * 360 / 96);
+            if (w < 40 || w > maxW || h < 18 || h > maxH) return false;
             if (!Native.InVirtualScreen(rect.Left, rect.Top)) return false;
 
             if (haveFgRect)
             {
-                if (rect.Right < fgRect.Left - 120 || rect.Left > fgRect.Right + 120 ||
-                    rect.Bottom < fgRect.Top - 120 || rect.Top > fgRect.Bottom + 180)
+                int padX = Math.Max(120, dpi * 120 / 96);
+                int padBottom = Math.Max(180, dpi * 180 / 96);
+                if (rect.Right < fgRect.Left - padX || rect.Left > fgRect.Right + padX ||
+                    rect.Bottom < fgRect.Top - padX || rect.Top > fgRect.Bottom + padBottom)
                     return false;
             }
             return true;
         }
 
-        static RECT CaretFromCandidateRect(RECT cand, RECT fgRect, bool haveFgRect, int dpi)
+        internal static RECT CaretFromCandidateRect(
+            RECT cand, bool isWeType,
+            RECT fgRect, bool haveFgRect,
+            RECT work, bool haveWork,
+            int dpi,
+            bool hasHintY, int hintY)
         {
-            int lineH = Math.Max(16, dpi * 20 / 96);
-            int gap = Math.Max(2, dpi * 4 / 96);
+            double scale = dpi / 96.0;
+            int lineH = Math.Max(16, (int)Math.Round(20.0 * scale));
+            int gap = Math.Max(2, (int)Math.Round(4.0 * scale));
             int x = cand.Left;
 
             int top = cand.Top - lineH - gap;
             int bottom = cand.Top - gap;
 
-            if (haveFgRect && top < fgRect.Top && (cand.Bottom + gap + lineH <= fgRect.Bottom + 16))
+            bool flippedAbove = false;
+            int belowTop = cand.Bottom + gap;
+            int belowBottom = belowTop + lineH;
+            int bottomTol = (int)Math.Round(16.0 * scale);
+
+            bool topClipped = (haveFgRect && top < fgRect.Top) || (haveWork && top < work.Top);
+            if (topClipped)
             {
-                top = cand.Bottom + gap;
-                bottom = top + lineH;
+                flippedAbove = true;
+            }
+            else if (haveWork)
+            {
+                int candW = cand.Right - cand.Left;
+                int candH = cand.Bottom - cand.Top;
+
+                if (isWeType)
+                {
+                    // Horizontal WeType Direct2D candidate bars reserve ~98.33 * fontScale DIPs
+                    // above work.Bottom and flip above the caret by subtracting 44 DIPs from
+                    // y_anchor (= caret.Bottom + 10 DIPs). Vertical bars use candH and 20 DIPs.
+                    bool horizontal = candW > candH && candH <= (int)Math.Round(120.0 * scale);
+                    int flipJump = (int)Math.Round((horizontal ? 44.0 : 20.0) * scale);
+                    int anchorPad = (int)Math.Round(10.0 * scale);
+                    int caretBelowOffset = flipJump - anchorPad;
+
+                    int minReserve, maxReserve;
+                    if (horizontal)
+                    {
+                        double heightDip = candH / scale;
+                        double minFs = heightDip <= 55.0 ? Math.Max(0.8, Math.Min(1.5, heightDip / 34.33)) : 1.0;
+                        double maxFs = heightDip <= 55.0 ? Math.Max(1.0, Math.Min(1.6, heightDip / 34.33)) : 1.5;
+                        minReserve = Math.Max(candH, (int)Math.Ceiling(98.33 * minFs * scale));
+                        maxReserve = Math.Max(minReserve, (int)Math.Ceiling(98.33 * maxFs * scale));
+                    }
+                    else
+                    {
+                        minReserve = candH;
+                        maxReserve = candH;
+                    }
+
+                    int estCaretBottom = cand.Bottom + caretBelowOffset;
+                    bool caretFitsBelow = estCaretBottom <= work.Bottom + bottomTol &&
+                                          (!haveFgRect || estCaretBottom <= fgRect.Bottom + bottomTol);
+                    if (caretFitsBelow)
+                    {
+                        bool mustBeFlipped = cand.Top > work.Bottom - minReserve + 2;
+                        bool couldBeFlipped = cand.Bottom + flipJump > work.Bottom - maxReserve - (int)Math.Round(8.0 * scale);
+                        if (mustBeFlipped || (couldBeFlipped && hasHintY && hintY >= cand.Bottom - gap))
+                        {
+                            flippedAbove = true;
+                            belowBottom = Math.Min(work.Bottom - 2, estCaretBottom);
+                            if (haveFgRect && belowBottom > fgRect.Bottom) belowBottom = fgRect.Bottom;
+                            belowTop = belowBottom - lineH;
+                        }
+                    }
+                }
+                else
+                {
+                    int maxBottomDist = candH + lineH + (int)Math.Round(48.0 * scale);
+                    bool couldBeFlipped = (work.Bottom - cand.Bottom) <= maxBottomDist &&
+                                          belowBottom <= work.Bottom + bottomTol &&
+                                          (!haveFgRect || belowBottom <= fgRect.Bottom + bottomTol);
+                    if (couldBeFlipped && hasHintY && hintY >= cand.Bottom - gap)
+                    {
+                        flippedAbove = true;
+                    }
+                }
+            }
+
+            if (flippedAbove && (!haveFgRect || belowBottom <= fgRect.Bottom + (int)Math.Round(20.0 * scale)))
+            {
+                top = belowTop;
+                bottom = belowBottom;
             }
 
             if (haveFgRect)
