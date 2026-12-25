@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.Drawing.Text;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -9,6 +10,7 @@ using System.Threading;
 using System.Windows.Forms;
 using Accessibility;
 using Microsoft.Win32;
+using Media = System.Windows.Media;
 
 namespace ImeCaretIndicator
 {
@@ -20,9 +22,13 @@ namespace ImeCaretIndicator
             bool diag = Environment.GetEnvironmentVariable("IMETIP_DIAG") == "1";
             if (args != null)
             {
-                foreach (var a in args)
-                    if (string.Equals(a, "--diag", StringComparison.OrdinalIgnoreCase)) diag = true;
+                for (int i = 0; i < args.Length; i++)
+                {
+                    if (string.Equals(args[i], "--diag", StringComparison.OrdinalIgnoreCase))
+                        diag = true;
+                }
             }
+
             bool created;
             using (var mutex = new Mutex(true, "Local\\ImeCaretIndicator", out created))
             {
@@ -54,79 +60,199 @@ namespace ImeCaretIndicator
         Pointer
     }
 
+    [Flags]
+    enum WakeReason
+    {
+        None = 0,
+        Foreground = 1 << 0,
+        Focus = 1 << 1,
+        CaretShow = 1 << 2,
+        ClickDown = 1 << 3,
+        ClickUp = 1 << 4,
+        ShiftTap = 1 << 5,
+        ImeHotkey = 1 << 6,
+        CapsKey = 1 << 7,
+        Typing = 1 << 8,
+        EnterKey = 1 << 9,
+        CandidateShow = 1 << 10,
+        Startup = 1 << 11,
+        CaretRetry = 1 << 12
+    }
+
+    // Worker-owned. A Shift release requests a reading; it is not evidence of a toggle.
+    sealed class ShiftConfirmation
+    {
+        const int SampleGapMs = 12;
+        const int GuardMs = 230;
+        const int TimeoutMs = 480;
+
+        int _released, _since;
+        string _candidate;
+        bool _following;
+
+        public bool Pending { get; private set; }
+        public int NextTick { get; private set; }
+
+        public void Reset()
+        {
+            Pending = false;
+            _following = false;
+            _candidate = null;
+        }
+
+        public void Begin(int released)
+        {
+            Reset();
+            _released = released;
+            Pending = true;
+            NextTick = released;
+        }
+
+        // A null result leaves the last confirmed label alone. Only the initial
+        // confirmation schedules probes; subsequent checks reuse normal caret follow.
+        public string Observe(string reading, string current, int now, out bool confirmed)
+        {
+            confirmed = false;
+            if (!Pending && !_following) return reading;
+
+            if (_following && reading == current)
+            {
+                _candidate = null;
+                return current;
+            }
+
+            if (reading != _candidate)
+            {
+                _candidate = reading;
+                _since = now;
+            }
+
+            int stable = unchecked(now - _since);
+            if (_following)
+            {
+                if (reading == null || stable < GuardMs) return null;
+                _candidate = null;
+                return reading;
+            }
+
+            int elapsed = unchecked(now - _released);
+            // Two independent readings of a new mode are sufficient. Only the
+            // unchanged mode may be a stale pre-release value from a slow IME.
+            bool changed = reading != null && reading != current;
+            if (reading != null && stable >= SampleGapMs && (changed || elapsed >= GuardMs))
+            {
+                Pending = false;
+                _following = true;
+                _candidate = null;
+                confirmed = true; // Also refresh the badge when the IME stayed unchanged.
+                return reading;
+            }
+
+            if (elapsed >= TimeoutMs)
+                Reset();
+            else
+            {
+                // Probe promptly at first, then back off if IMM is still catching up.
+                // Unrelated caret/focus wakes must not postpone a pending confirmation.
+                int wait = changed ? SampleGapMs - stable : (elapsed < 60 ? SampleGapMs : 30);
+                if (!changed && elapsed < GuardMs) wait = Math.Min(wait, GuardMs - elapsed);
+                NextTick = unchecked(now + Math.Min(wait, TimeoutMs - elapsed));
+            }
+            return null;
+        }
+    }
+
     sealed class HintApp : ApplicationContext
     {
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         const string RunValue = "ImeCaretIndicator";
         const int HoldMs = 1200;
+        const int FollowIntervalMs = 55;
+        const int TypingWatchMs = 1400;
 
+        // UI-thread only components
         readonly Overlay _overlay = new Overlay();
-        readonly UiaCaret _uia = new UiaCaret();
-        readonly CandidateTracker _candidates = new CandidateTracker();
-        readonly System.Windows.Forms.Timer _poll = new System.Windows.Forms.Timer();
+        readonly Control _marshal;
         readonly System.Windows.Forms.Timer _fade = new System.Windows.Forms.Timer();
-        readonly System.Windows.Forms.Timer _kick = new System.Windows.Forms.Timer();
-        readonly string _diagPath;
-
+        readonly System.Windows.Forms.Timer _hideTimer = new System.Windows.Forms.Timer();
         readonly NotifyIcon _tray;
         readonly MenuItem _autoStartItem;
+        readonly uint _selfPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+        readonly StringBuilder _clsBuf = new StringBuilder(128);
+        readonly StringBuilder _titleBuf = new StringBuilder(128);
 
-        int _fadeFrom, _fadeTo, _fadeMs;
-        DateTime _fadeStart;
-        bool _hiding;
+        // WinEvent hooks on UI thread (async out-of-context, zero blocking)
+        Native.WinEventDelegate _winEventProc;
+        IntPtr _hookForeground;
+        IntPtr _hookCapture;
+        IntPtr _hookFocus;
+        IntPtr _hookShow;
 
-        string _state; // "中" / "英"
+        // Raw keyboard messages and the compatibility hook run on the same thread.
+        Thread _kbdThread;
+        uint _kbdThreadId;
+        readonly ManualResetEventSlim _kbdReady = new ManualResetEventSlim(false);
+        Native.HookProc _kbdHookProc;
+        IntPtr _kbdHook;
+        bool _rawKeyboard;
+        bool _shiftDown;
+        bool _shiftUsedOtherKey;
+        int _lastTypingWakeTick;
+
+        // Dedicated MTA background worker for all cross-process calls (IME / MSAA / UIA)
+        readonly AutoResetEvent _wakeEvent = new AutoResetEvent(false);
+        readonly object _sigLock = new object();
+        WakeReason _pendingReasons;
+        int _earliestRunTick;
+        bool _pendingClickIBeam;
+        IntPtr _pendingClickRoot;
+        int _shiftTapTick;
+        long _diagShiftStart;
+        IntPtr _pendingCandHwnd;
+        volatile bool _stopping;
+        volatile bool _overlayActive;
+        int _overlaySeq;
+        Thread _workerThread;
+
+        // Worker-owned state (accessed only on _workerThread)
+        readonly string _diagPath;
+        readonly CandidateTracker _candidates = new CandidateTracker();
+        readonly Dictionary<IntPtr, WindowAnchor> _anchors = new Dictionary<IntPtr, WindowAnchor>();
+        UiaCaret _uia;
+        bool _uiaInitAttempted;
+        string _state;
         bool _capsOn;
         IntPtr _focus;
-        int _dpi = 96;
-        DateTime _shownAt;
         RECT _shownCaret;
         CaretSource _shownSource = CaretSource.None;
-
-        // GuiInfo selection-hold: classic controls temporarily hide hwndCaret while text is selected
         IntPtr _lastGuiFocus;
         RECT _lastGuiCaret;
         bool _hasLastGui;
+        IntPtr _lastCaretHwnd;
+        IntPtr _retryCaretFocus;
+        readonly ShiftConfirmation _shift = new ShiftConfirmation();
+        IntPtr _inputFocus;
+        int _typingWatchUntilTick;
+        int _followUntilTick;
+        int _lastFollowTick;
 
-        // Short negative cache when UIA returns nothing on an opaque window (reset on click/focus change)
-        IntPtr _uiaMissHwnd;
-        DateTime _uiaMissAt = DateTime.MinValue;
-        bool _uiaMissReadOnly;
-        bool _uiaMissNonEditable;
-
-        // Window-relative REAL caret anchors (observed ONLY from real caret APIs or live IME candidate windows - NEVER mouse click coords)
-        readonly Dictionary<IntPtr, WindowAnchor> _anchors = new Dictionary<IntPtr, WindowAnchor>();
-
-        // Hooks & input state
-        IntPtr _kbdHook = IntPtr.Zero;
-        Native.HookProc _kbdHookProc;
-        IntPtr _mouseHook = IntPtr.Zero;
-        Native.HookProc _mouseHookProc;
-
-        bool _shiftDown;
-        bool _shiftUsedOtherKey;
-        DateTime _shiftDownAt;
-        DateTime _shiftUpAt;
-        bool _pendingShiftFlip;
-        string _stateBeforeShift;
-
-        bool _clickPending;
-        bool _clickReleased;
-        bool _clickWasIBeam;
-        IntPtr _clickRootHwnd;
-        DateTime _clickAt = DateTime.MinValue;
+        // UI fade state
+        int _fadeFrom, _fadeTo, _fadeMs;
+        int _fadeStartTick;
+        bool _hiding;
+        string _lastTrayText = "输入法提示";
+        readonly IntPtr _ibeamCursor;
 
         struct WindowAnchor
         {
             public int DxLeft;
-            public int MinDxLeft;    // Start-of-line X for the current vertical band (restored on Enter)
+            public int MinDxLeft;
             public int DyEdge;
             public bool FromBottom;
             public int Height;
-            public int WinW;
-            public int WinH;
+            public int Dpi;
             public CaretSource Source;
-            public DateTime UpdatedAt;
+            public int UpdatedTick;
         }
 
         public HintApp() : this(false) { }
@@ -135,6 +261,12 @@ namespace ImeCaretIndicator
         {
             if (diag) _diagPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "ImeTip_diag.log");
             EnsureAutoStart();
+
+            _ibeamCursor = Native.LoadCursor(IntPtr.Zero, new IntPtr(32513 /*IDC_IBEAM*/));
+
+            _marshal = new Control();
+            var handle = _marshal.Handle; // force handle creation on UI thread
+            if (handle == IntPtr.Zero) throw new InvalidOperationException("Failed to create marshal window.");
 
             _autoStartItem = new MenuItem("开机启动", ToggleAutoStart);
             _autoStartItem.Checked = IsAutoStartOn();
@@ -148,70 +280,449 @@ namespace ImeCaretIndicator
             _tray = new NotifyIcon
             {
                 Icon = MakeIcon(),
-                Text = "输入法提示",
+                Text = _lastTrayText,
                 Visible = true,
                 ContextMenu = menu
             };
 
-            _kbdHookProc = HandleKeyboard;
-            _kbdHook = Native.SetWindowsHookEx(13 /*WH_KEYBOARD_LL*/, _kbdHookProc, Native.GetModuleHandle(null), 0);
-            _mouseHookProc = HandleMouse;
-            _mouseHook = Native.SetWindowsHookEx(14 /*WH_MOUSE_LL*/, _mouseHookProc, Native.GetModuleHandle(null), 0);
-
-            _candidates.Start();
-
             _fade.Interval = 16;
             _fade.Tick += FadeTick;
 
-            _kick.Interval = 22;
-            _kick.Tick += delegate { _kick.Stop(); Poll(null, EventArgs.Empty); };
+            _hideTimer.Interval = HoldMs;
+            _hideTimer.Tick += delegate
+            {
+                _hideTimer.Stop();
+                HideUi();
+            };
 
-            _poll.Interval = 50;
-            _poll.Tick += Poll;
-            _poll.Start();
+            StartWinEvents();
+            StartKeyboardHookThread();
+
+            _workerThread = new Thread(WorkerLoop)
+            {
+                Name = "ImeTip.Worker",
+                IsBackground = true
+            };
+            _workerThread.SetApartmentState(ApartmentState.MTA);
+            _workerThread.Start();
+
+            SignalWorker(WakeReason.Startup, 0);
         }
 
-        static Icon MakeIcon()
+        void StartWinEvents()
         {
-            using (var bmp = new Bitmap(32, 32))
-            using (var g = Graphics.FromImage(bmp))
+            _winEventProc = OnWinEvent;
+            const uint flags = 0x0002; // WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+            _hookForeground = Native.SetWinEventHook(0x0003, 0x0003, IntPtr.Zero, _winEventProc, 0, 0, flags); // EVENT_SYSTEM_FOREGROUND
+            _hookCapture = Native.SetWinEventHook(0x0008, 0x0009, IntPtr.Zero, _winEventProc, 0, 0, flags);    // EVENT_SYSTEM_CAPTURESTART..END
+            _hookFocus = Native.SetWinEventHook(0x8005, 0x8005, IntPtr.Zero, _winEventProc, 0, 0, flags);      // EVENT_OBJECT_FOCUS
+            _hookShow = Native.SetWinEventHook(0x8002, 0x8002, IntPtr.Zero, _winEventProc, 0, 0, flags);       // EVENT_OBJECT_SHOW
+        }
+
+        void OnWinEvent(IntPtr hook, uint evt, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
+        {
+            if (_stopping || hwnd == IntPtr.Zero) return;
+
+            if (evt == 0x0003 /*EVENT_SYSTEM_FOREGROUND*/)
             {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-                using (var b = new SolidBrush(Color.FromArgb(34, 34, 36)))
-                using (var path = Overlay.Rounded(new Rectangle(1, 1, 30, 30), 8))
-                    g.FillPath(b, path);
-                using (var f = new Font("Segoe UI", 21f, FontStyle.Bold, GraphicsUnit.Pixel))
-                using (var tb = new SolidBrush(Color.White))
-                using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-                    g.DrawString("T", f, tb, new RectangleF(0, 1, 32, 31), sf);
-                IntPtr hIcon = bmp.GetHicon();
-                try
+                SignalWorker(WakeReason.Foreground, 20);
+                return;
+            }
+
+            if (evt == 0x8005 /*EVENT_OBJECT_FOCUS*/)
+            {
+                if (idObject == 0 || idObject == -4 /*OBJID_CLIENT*/ || idChild != 0)
                 {
-                    using (var tmp = Icon.FromHandle(hIcon))
-                        return (Icon)tmp.Clone();
+                    if (IsIBeamCursorFast())
+                    {
+                        IntPtr root = Native.GetAncestor(hwnd, 2 /*GA_ROOT*/);
+                        lock (_sigLock)
+                        {
+                            _pendingClickIBeam = true;
+                            _pendingClickRoot = root != IntPtr.Zero ? root : hwnd;
+                        }
+                    }
+                    SignalWorker(WakeReason.Focus, 15);
                 }
-                finally
+                return;
+            }
+
+            if (evt == 0x0008 /*EVENT_SYSTEM_CAPTURESTART*/ || evt == 0x0009 /*EVENT_SYSTEM_CAPTUREEND*/)
+            {
+                bool ibeam = IsIBeamCursorFast();
+                bool isUp = (evt == 0x0009);
+                // Ignore clicks with non-IBeam cursor unless releasing capture over an already tracked I-Beam click
+                if (!ibeam && !isUp) return;
+
+                IntPtr root = Native.GetAncestor(hwnd, 2 /*GA_ROOT*/);
+                if (root == IntPtr.Zero) root = hwnd;
+
+                lock (_sigLock)
                 {
-                    Native.DestroyIcon(hIcon);
+                    if (isUp)
+                    {
+                        if (!ibeam && !_pendingClickIBeam) return;
+                        _pendingClickIBeam = _pendingClickIBeam || ibeam;
+                    }
+                    else
+                    {
+                        _pendingClickIBeam = true;
+                    }
+                    _pendingClickRoot = root;
+                }
+                SignalWorker(isUp ? WakeReason.ClickUp : WakeReason.ClickDown, isUp ? 35 : 25);
+                return;
+            }
+
+            if (evt == 0x8002 /*EVENT_OBJECT_SHOW*/)
+            {
+                if (idChild != 0) return;
+                if (idObject == -8 /*OBJID_CARET*/)
+                {
+                    SignalWorker(WakeReason.CaretShow, 10);
+                    return;
+                }
+                if (idObject == 0 /*OBJID_WINDOW*/)
+                {
+                    uint pid;
+                    Native.GetWindowThreadProcessId(hwnd, out pid);
+                    if (pid == 0 || pid == _selfPid) return;
+                    if (IsCandidateClassFast(hwnd))
+                    {
+                        lock (_sigLock) { _pendingCandHwnd = hwnd; }
+                        SignalWorker(WakeReason.CandidateShow, 0);
+                    }
                 }
             }
         }
 
-        void Poll(object sender, EventArgs e)
+        bool IsIBeamCursorFast()
         {
+            if (_ibeamCursor == IntPtr.Zero) return false;
+            var ci = new CURSORINFO { cbSize = Marshal.SizeOf(typeof(CURSORINFO)) };
+            if (!Native.GetCursorInfo(ref ci)) return false;
+            return (ci.flags & 1 /*CURSOR_SHOWING*/) != 0 && ci.hCursor == _ibeamCursor;
+        }
+
+        bool IsCandidateClassFast(IntPtr hwnd)
+        {
+            _clsBuf.Length = 0;
+            int n = Native.GetClassName(hwnd, _clsBuf, _clsBuf.Capacity);
+            if (n <= 0) return false;
+            string cls = _clsBuf.ToString();
+
+            if (cls.IndexOf("Decoration", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                cls.IndexOf("Shadow", StringComparison.OrdinalIgnoreCase) >= 0)
+                return false;
+
+            if (cls.IndexOf("Candidate", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                cls.IndexOf("Weasel", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                cls.IndexOf("IMECand", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                cls.IndexOf("CandWnd", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                cls.IndexOf("TSF_Cand", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                cls.IndexOf("SogouPY", StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+
+            if (cls.Equals("Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase))
+            {
+                _titleBuf.Length = 0;
+                int tn = Native.GetWindowText(hwnd, _titleBuf, _titleBuf.Capacity);
+                if (tn > 0)
+                {
+                    string title = _titleBuf.ToString();
+                    if (title.IndexOf("Text Input", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        title.IndexOf("输入", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        void StartKeyboardHookThread()
+        {
+            _kbdThread = new Thread(KeyboardHookThreadProc)
+            {
+                Name = "ImeTip.KbdHook",
+                IsBackground = true,
+                Priority = ThreadPriority.AboveNormal
+            };
+            _kbdThread.Start();
+            _kbdReady.Wait(2000);
+        }
+
+        void KeyboardHookThreadProc()
+        {
+            _kbdThreadId = Native.GetCurrentThreadId();
+            var module = Native.GetModuleHandle(null);
+            // A message-only window receives physical input even if Windows drops the LL hook.
+            var sink = Native.CreateWindowEx(0, "STATIC", null, 0, 0, 0, 0, 0,
+                new IntPtr(-3) /*HWND_MESSAGE*/, IntPtr.Zero, module, IntPtr.Zero);
+            var keyboard = new RAWINPUTDEVICE { usagePage = 1, usage = 6, flags = 0x100 /*RIDEV_INPUTSINK*/, target = sink };
+            uint deviceSize = (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICE));
+            uint headerSize = (uint)Marshal.SizeOf(typeof(RAWINPUTHEADER));
+            uint packetSize = (uint)Marshal.SizeOf(typeof(RAWKEYBOARDINPUT));
+            _rawKeyboard = sink != IntPtr.Zero && Native.RegisterRawInputDevices(ref keyboard, 1, deviceSize);
+
+            _kbdHookProc = HandleKeyboard;
+            _kbdHook = Native.SetWindowsHookEx(13 /*WH_KEYBOARD_LL*/, _kbdHookProc, module, 0);
+            _kbdReady.Set();
+
+            try
+            {
+                MSG msg;
+                while (Native.GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+                {
+                    if (msg.message == 0x00FF /*WM_INPUT*/ && msg.hwnd == sink && !_stopping)
+                    {
+                        uint size = packetSize;
+                        RAWKEYBOARDINPUT input;
+                        if (Native.GetRawInputData(msg.lParam, 0x10000003 /*RID_INPUT*/, out input, ref size, headerSize) == packetSize &&
+                            input.header.type == 1 /*RIM_TYPEKEYBOARD*/ && input.vkey < 0xFF && input.makeCode != 0xFF)
+                            OnKeyboardInput(input.vkey, (input.flags & 1 /*RI_KEY_BREAK*/) == 0);
+                    }
+                    // Let the window's default procedure release the raw input packet.
+                    Native.DispatchMessage(ref msg);
+                }
+            }
+            finally
+            {
+                if (_kbdHook != IntPtr.Zero) Native.UnhookWindowsHookEx(_kbdHook);
+                if (_rawKeyboard)
+                {
+                    keyboard.flags = 1; // RIDEV_REMOVE
+                    keyboard.target = IntPtr.Zero;
+                    Native.RegisterRawInputDevices(ref keyboard, 1, deviceSize);
+                }
+                if (sink != IntPtr.Zero) Native.DestroyWindow(sink);
+            }
+        }
+
+        IntPtr HandleKeyboard(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            // Software keyboards can generate injected events without a raw device packet.
+            // Never handle a physical Shift through both paths.
+            if (nCode >= 0 && !_stopping && (!_rawKeyboard || (Marshal.ReadInt32(lParam, 8) & 0x10 /*LLKHF_INJECTED*/) != 0))
+            {
+                int msg = wParam.ToInt32();
+                OnKeyboardInput(Marshal.ReadInt32(lParam), msg == 0x0100 || msg == 0x0104);
+            }
+            return Native.CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+        }
+
+        void OnKeyboardInput(int vk, bool down)
+        {
+            // RAWKEYBOARD can report generic VK_SHIFT; the LL hook normally reports a side.
+            if (vk == 0x10 || vk == 0xA0 || vk == 0xA1)
+            {
+                if (down)
+                {
+                    if (!_shiftDown)
+                    {
+                        _shiftDown = true;
+                        _shiftUsedOtherKey = false;
+                    }
+                }
+                else if (_shiftDown)
+                {
+                    _shiftDown = false;
+                    if (!_shiftUsedOtherKey)
+                    {
+                        SignalWorker(WakeReason.ShiftTap, 0);
+                    }
+                    else if ((Native.GetAsyncKeyState(0x12) & 0x8000) != 0 || (Native.GetAsyncKeyState(0x11) & 0x8000) != 0)
+                        SignalWorker(WakeReason.ImeHotkey, 25);
+                }
+                return;
+            }
+
+            if (down && _shiftDown) _shiftUsedOtherKey = true;
+            if (vk == 0x14 /*VK_CAPITAL*/)
+                SignalWorker(WakeReason.CapsKey, 18);
+            else if (down && vk == 0x0D /*VK_RETURN*/)
+                SignalWorker(WakeReason.EnterKey, 0);
+            else if (down && vk == 0x20 /*VK_SPACE*/)
+            {
+                bool ctrl = (Native.GetAsyncKeyState(0x11) & 0x8000) != 0;
+                bool win = (Native.GetAsyncKeyState(0x5B) & 0x8000) != 0 || (Native.GetAsyncKeyState(0x5C) & 0x8000) != 0;
+                if (ctrl || win) SignalWorker(WakeReason.ImeHotkey, 25);
+                else SignalTypingThrottled();
+            }
+            else if (down && (vk == 0x08 || vk == 0x2E || (vk >= 0x30 && vk <= 0x5A) || (vk >= 0xBA && vk <= 0xDF)))
+                SignalTypingThrottled();
+        }
+
+        void SignalTypingThrottled()
+        {
+            int now = Environment.TickCount;
+            if (unchecked(now - _lastTypingWakeTick) < 120) return;
+            _lastTypingWakeTick = now;
+            SignalWorker(WakeReason.Typing, 0);
+        }
+
+        void SignalWorker(WakeReason reason, int delayMs)
+        {
+            if (_stopping) return;
+            int now = Environment.TickCount;
+            int target = unchecked(now + delayMs);
+            lock (_sigLock)
+            {
+                if (reason == WakeReason.ShiftTap)
+                {
+                    Volatile.Write(ref _shiftTapTick, now);
+                    if (_diagPath != null) Interlocked.Exchange(ref _diagShiftStart, System.Diagnostics.Stopwatch.GetTimestamp());
+                    Interlocked.Increment(ref _overlaySeq);
+                }
+                if (_pendingReasons == WakeReason.None)
+                {
+                    _earliestRunTick = target;
+                }
+                else if (delayMs == 0 || unchecked(target - _earliestRunTick) < 0)
+                {
+                    _earliestRunTick = target;
+                }
+                _pendingReasons |= reason;
+            }
+            _wakeEvent.Set();
+        }
+
+        void WorkerLoop()
+        {
+            try
+            {
+                while (!_stopping)
+                {
+                    int waitMs = ComputeWaitMs();
+                    if (waitMs > 0 || waitMs == Timeout.Infinite)
+                    {
+                        _wakeEvent.WaitOne(waitMs);
+                        if (_stopping) break;
+                    }
+
+                    WakeReason reasons;
+                    bool clickIBeam;
+                    IntPtr clickRoot;
+                    int shiftTapTick;
+                    IntPtr candHwnd;
+
+                    lock (_sigLock)
+                    {
+                        // A Shift confirmation can be due before a delayed click or
+                        // caret retry. Leave the later event queued for its own tick.
+                        reasons = _pendingReasons;
+                        if (reasons != WakeReason.None && unchecked(_earliestRunTick - Environment.TickCount) > 2)
+                            reasons = WakeReason.None;
+                        else
+                            _pendingReasons = WakeReason.None;
+                        clickIBeam = _pendingClickIBeam;
+                        clickRoot = _pendingClickRoot;
+                        shiftTapTick = _shiftTapTick;
+                        candHwnd = (reasons & WakeReason.CandidateShow) != 0 ? _pendingCandHwnd : IntPtr.Zero;
+                        if (reasons != WakeReason.None)
+                        {
+                            if ((reasons & WakeReason.ClickUp) != 0 ||
+                                ((reasons & (WakeReason.Focus | WakeReason.Foreground)) != 0 && (reasons & WakeReason.ClickDown) == 0))
+                                _pendingClickIBeam = false;
+                            if ((reasons & WakeReason.CandidateShow) != 0) _pendingCandHwnd = IntPtr.Zero;
+                        }
+                    }
+
+                    ProcessWorkerTick(reasons, clickIBeam, clickRoot, shiftTapTick, candHwnd);
+                }
+            }
+            catch
+            {
+                // Keep background thread from crashing process on shutdown races
+            }
+            finally
+            {
+                if (_uia != null) { _uia.Dispose(); _uia = null; }
+            }
+        }
+
+        int ComputeWaitMs()
+        {
+            int now = Environment.TickCount;
+            int wait = Timeout.Infinite;
+
+            lock (_sigLock)
+            {
+                if (_pendingReasons != WakeReason.None)
+                {
+                    int rem = unchecked(_earliestRunTick - now);
+                    if (rem <= 0) return 0;
+                    wait = rem;
+                }
+            }
+
+            if (_shift.Pending)
+                wait = ClampWait(wait, unchecked(_shift.NextTick - now));
+
+            if (_overlayActive)
+            {
+                int left = unchecked(_followUntilTick - now);
+                if (left > 0)
+                {
+                    int nextFollow = FollowIntervalMs - unchecked(now - _lastFollowTick);
+                    wait = ClampWait(wait, nextFollow <= 0 ? 1 : nextFollow);
+                }
+            }
+
+            if (unchecked(_typingWatchUntilTick - now) > 0 && _candidates.HasKnown)
+            {
+                wait = ClampWait(wait, 120);
+            }
+
+            return wait;
+        }
+
+        static int ClampWait(int current, int candidate)
+        {
+            if (candidate < 1) candidate = 1;
+            if (current == Timeout.Infinite || candidate < current) return candidate;
+            return current;
+        }
+
+        void ProcessWorkerTick(WakeReason reasons, bool clickIBeam, IntPtr clickRoot, int shiftTapTick, IntPtr candHwnd)
+        {
+            int now = Environment.TickCount;
+
+            if (candHwnd != IntPtr.Zero)
+                _candidates.Remember(candHwnd);
+
+            if ((reasons & WakeReason.EnterKey) != 0)
+                ResetAnchorToLineStart(_focus);
+
+            if ((reasons & WakeReason.Typing) != 0)
+                _typingWatchUntilTick = unchecked(now + TypingWatchMs);
+
+            bool hasTrigger = (reasons & (WakeReason.Foreground | WakeReason.Focus | WakeReason.CaretShow |
+                                          WakeReason.ClickDown | WakeReason.ClickUp | WakeReason.ShiftTap |
+                                          WakeReason.ImeHotkey | WakeReason.CapsKey | WakeReason.Startup | WakeReason.CaretRetry)) != 0;
+
+            bool needFollow = _overlayActive && unchecked(_followUntilTick - now) > 0 &&
+                              unchecked(now - _lastFollowTick) >= FollowIntervalMs - 5;
+
+            bool needCandWatch = (reasons & (WakeReason.CandidateShow | WakeReason.Typing)) != 0 ||
+                                 (unchecked(_typingWatchUntilTick - now) > 0 && _candidates.HasKnown);
+
+            bool shiftDue = _shift.Pending && unchecked(now - _shift.NextTick) >= 0;
+            if (!hasTrigger && !needFollow && !shiftDue && !needCandWatch)
+                return;
+
             IntPtr fg = Native.GetForegroundWindow();
-            if (fg == IntPtr.Zero) { Hide(); return; }
-
-            if (_overlay.Visible && (DateTime.Now - _shownAt).TotalMilliseconds > HoldMs)
-                Hide();
-
             uint pid;
             uint tid = Native.GetWindowThreadProcessId(fg, out pid);
-            if (tid == 0) { Hide(); return; }
+            if (tid == 0 || pid == _selfPid)
+            {
+                _shift.Reset();
+                _inputFocus = IntPtr.Zero;
+                _retryCaretFocus = IntPtr.Zero;
+                if (_overlayActive) PostHide();
+                return;
+            }
 
             int dpi = Native.GetWindowMonitorDpi(fg);
-            _dpi = dpi;
 
             GUITHREADINFO gti;
             bool haveGti = Native.TryGetGuiThreadInfo(tid, out gti);
@@ -220,104 +731,121 @@ namespace ImeCaretIndicator
             RECT winRect;
             bool haveWin = Native.GetWindowRect(fg, out winRect);
 
-            // Passively observe any visible IME candidate window (e.g. WeType / MS Pinyin / Sogou / Rime)
-            // continuously while typing, NOT only after Shift closes it!
+            // Fast O(1) check against event-discovered candidate HWNDs (zero EnumWindows)
             RECT liveCandCaret;
-            bool haveLiveCand = _candidates.TryGetLiveCaret(fg, winRect, haveWin, dpi, out liveCandCaret);
+            bool haveLiveCand = _candidates.TryGetLiveCaret(winRect, haveWin, dpi, out liveCandCaret);
             if (haveLiveCand && haveWin)
             {
-                SaveWindowAnchor(fg, winRect, liveCandCaret, CaretSource.ImeCandidate);
+                SaveWindowAnchor(fg, winRect, dpi, liveCandCaret, CaretSource.ImeCandidate);
             }
+
+            // If we only woke up to watch candidate windows while typing (overlay not shown), we're done
+            if (!hasTrigger && !needFollow && !shiftDue)
+                return;
 
             bool capsNow = (Native.GetKeyState(0x14 /*VK_CAPITAL*/) & 1) != 0;
             bool capsChanged = capsNow != _capsOn;
             _capsOn = capsNow;
 
-            bool isChineseLayout;
-            string state = ImeState.Query(fg, hwndFocus, tid, out isChineseLayout);
+            bool focusChanged = fg != _focus;
+            bool retryCaret = (reasons & WakeReason.CaretRetry) != 0 &&
+                              !focusChanged && _retryCaretFocus == hwndFocus;
+            if (focusChanged || (reasons & WakeReason.CaretRetry) != 0)
+                _retryCaretFocus = IntPtr.Zero;
+            bool inputChanged = focusChanged || hwndFocus != _inputFocus;
+            _inputFocus = hwndFocus;
+            if (inputChanged || capsChanged || (reasons & (WakeReason.ImeHotkey | WakeReason.CapsKey)) != 0 ||
+                (!_shift.Pending && !_overlayActive && !retryCaret))
+                _shift.Reset();
+            if ((reasons & WakeReason.ShiftTap) != 0 && !focusChanged && !capsNow)
+                _shift.Begin(shiftTapTick);
 
-            if (_pendingShiftFlip)
+            string reading = ImeState.Query(fg, hwndFocus, tid);
+            if (shiftTapTick != Volatile.Read(ref _shiftTapTick)) return;
+
+            bool checkingShift = _shift.Pending;
+            bool shiftConfirmed;
+            string state = _shift.Observe(reading, _state, Environment.TickCount, out shiftConfirmed);
+            if (checkingShift && !shiftConfirmed)
             {
-                double sinceUp = (DateTime.Now - _shiftUpAt).TotalMilliseconds;
-                if (state != null && _stateBeforeShift != null && state != _stateBeforeShift)
-                {
-                    // Real IME already reported the flip!
-                    _pendingShiftFlip = false;
-                }
-                else if (sinceUp >= 45)
-                {
-                    _pendingShiftFlip = false;
-                    if (isChineseLayout && !capsNow && _stateBeforeShift != null && (state == null || state == _stateBeforeShift))
-                        state = _stateBeforeShift == "中" ? "英" : "中";
-                }
+                // Never let a focus, caret or retry wake publish an unconfirmed label.
+                if (needFollow) _lastFollowTick = now;
+                return;
+            }
+            if (shiftConfirmed) reasons |= WakeReason.ShiftTap;
+            long confirmedAt = shiftConfirmed && _diagPath != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+
+            if (reasons == WakeReason.Startup)
+            {
+                _state = state ?? "英";
+                _focus = fg;
+                return;
             }
 
             bool stateChanged = state != null && _state != null && state != _state;
-            bool focusChanged = fg != _focus;
-
-            bool clickShow = false;
-            bool clickReleasedIBeam = false;
-            if (_clickPending)
-            {
-                double clickAge = (DateTime.Now - _clickAt).TotalMilliseconds;
-                if (_clickRootHwnd != IntPtr.Zero && _clickRootHwnd != fg && clickAge < 180)
-                {
-                    // Clicked window is still becoming foreground; keep pending for the next tick
-                }
-                else
-                {
-                    clickShow = clickAge < 600;
-                    clickReleasedIBeam = clickShow && _clickReleased && _clickWasIBeam &&
-                                         (_clickRootHwnd == IntPtr.Zero || _clickRootHwnd == fg);
-                    _clickPending = false;
-                    if (_clickReleased)
-                    {
-                        _clickReleased = false;
-                        _clickWasIBeam = false;
-                    }
-                }
-            }
+            bool clickShow = (reasons & (WakeReason.ClickDown | WakeReason.ClickUp)) != 0;
+            bool clickReleasedIBeam = (reasons & WakeReason.ClickUp) != 0 && clickIBeam &&
+                                      (clickRoot == IntPtr.Zero || clickRoot == fg);
+            bool explicitInputChange = stateChanged || capsChanged || retryCaret || shiftConfirmed ||
+                                       (reasons & WakeReason.ImeHotkey) != 0 ||
+                                       (capsNow && (reasons & WakeReason.ShiftTap) != 0);
 
             if (focusChanged)
             {
                 _hasLastGui = false;
-                _uiaMissHwnd = IntPtr.Zero;
+                _lastCaretHwnd = IntPtr.Zero;
             }
-            else if (clickShow)
-            {
-                _uiaMissHwnd = IntPtr.Zero;
-            }
-
-            bool wantShow = stateChanged || focusChanged || capsChanged || clickShow;
 
             if (state != null) _state = state;
             else if (_state == null) _state = "英";
             _focus = fg;
 
-            if (!wantShow && !_overlay.Visible) return;
+            IntPtr curCaretHwnd = haveGti ? gti.hwndCaret : IntPtr.Zero;
+            bool newCaretAppeared = (reasons & WakeReason.CaretShow) != 0 &&
+                                    curCaretHwnd != IntPtr.Zero && curCaretHwnd != _lastCaretHwnd;
+            if (curCaretHwnd != IntPtr.Zero) _lastCaretHwnd = curCaretHwnd;
+
+            bool wantShow = explicitInputChange || focusChanged || clickShow ||
+                            newCaretAppeared ||
+                            ((reasons & WakeReason.Focus) != 0 && (curCaretHwnd != IntPtr.Zero || clickIBeam));
 
             if (wantShow)
             {
+                // While following the same input, change the text at the current
+                // position first. The next follow tick tracks any caret movement.
+                if (shiftConfirmed && !inputChanged && _overlayActive && !clickShow &&
+                    (reasons & (WakeReason.Foreground | WakeReason.Focus)) == 0 &&
+                    unchecked(_followUntilTick - now) > 0 && InsideWindow(winRect, haveWin, _shownCaret))
+                {
+                    _followUntilTick = unchecked(now + HoldMs);
+                    PostShow(_state, _shownCaret, dpi, true, confirmedAt);
+                    return;
+                }
+
+                bool allowAccessibility = explicitInputChange || clickIBeam || focusChanged;
                 RECT caret;
                 CaretSource source;
                 bool readonlyDoc;
                 bool nonEditableControl;
 
-                bool valid = TryDirectCaret(tid, fg, hwndFocus, haveGti, gti, winRect, haveWin,
-                    out caret, out source, out readonlyDoc, out nonEditableControl);
-
+                bool valid = TryDirectCaret(fg, hwndFocus, haveGti, gti, winRect, haveWin,
+                    allowAccessibility, out caret, out source, out readonlyDoc, out nonEditableControl);
+                if (fg != Native.GetForegroundWindow() || shiftTapTick != Volatile.Read(ref _shiftTapTick)) return;
                 if (valid && haveWin && (source == CaretSource.GuiInfo || source == CaretSource.MsaaCaret))
                 {
-                    SaveWindowAnchor(fg, winRect, caret, source);
+                    SaveWindowAnchor(fg, winRect, dpi, caret, source);
                 }
 
                 if (!valid && !readonlyDoc && !nonEditableControl)
                 {
-                    // Fallback for opaque self-drawn apps that expose no caret API while empty:
-                    // NEVER use mouse click coordinates as a caret anchor; ONLY use previously observed
-                    // real caret / live IME candidate positions for this window.
-                    bool allowSavedAnchor = stateChanged || capsChanged || clickReleasedIBeam;
-                    if (allowSavedAnchor)
+                    // UIA can briefly have no focused text range in the middle of a terminal redraw.
+                    // Retry once for this input site before falling back away from the caret.
+                    if (explicitInputChange && !retryCaret && !haveLiveCand)
+                    {
+                        _retryCaretFocus = hwndFocus;
+                        SignalWorker(WakeReason.CaretRetry, FollowIntervalMs);
+                    }
+                    else if (explicitInputChange || clickReleasedIBeam)
                     {
                         if (haveLiveCand)
                         {
@@ -325,17 +853,19 @@ namespace ImeCaretIndicator
                             source = CaretSource.ImeCandidate;
                             valid = true;
                         }
-                        else if (haveWin && TryGetWindowAnchor(fg, winRect, out caret, out source))
+                        else if (haveWin && TryGetWindowAnchor(fg, winRect, dpi, out caret, out source))
                         {
                             valid = true;
                         }
-                        else if ((stateChanged || capsChanged) && ImeState.HasImeContext(fg, hwndFocus))
+                        else if (explicitInputChange && ImeState.HasImeContext(fg, hwndFocus))
                         {
                             POINT mp;
                             if (Native.GetCursorPos(out mp) && Native.InVirtualScreen(mp.X, mp.Y))
                             {
-                                int lineH = Math.Max(16, dpi * 18 / 96);
-                                caret = new RECT(mp.X + 8, mp.Y - 2, mp.X + 9, mp.Y + lineH);
+                                int pointerDpi = Native.GetPointMonitorDpi(mp.X, mp.Y, dpi);
+                                int lineH = Math.Max(16, pointerDpi * 18 / 96);
+                                int x = mp.X + pointerDpi * 8 / 96;
+                                caret = new RECT(x, mp.Y - 2, x + 1, mp.Y + lineH);
                                 source = CaretSource.Pointer;
                                 valid = true;
                             }
@@ -345,39 +875,69 @@ namespace ImeCaretIndicator
 
                 if (_diagPath != null)
                 {
-                    LogDiag(fg, gti, haveGti, stateChanged, capsChanged, focusChanged, clickShow, clickReleasedIBeam,
+                    LogDiag(reasons, fg, gti, haveGti, stateChanged, capsChanged, focusChanged, clickShow, clickReleasedIBeam,
                         readonlyDoc, nonEditableControl, valid, source, caret);
                 }
 
-                if (valid) Show(caret, source);
-                else Hide();
+                if (valid)
+                {
+                    string label = capsNow ? "大" : (_state ?? "英");
+                    _shownCaret = caret;
+                    _shownSource = source;
+                    _followUntilTick = unchecked(now + HoldMs);
+                    _lastFollowTick = now;
+                    PostShow(label, caret, dpi, shiftConfirmed || retryCaret, confirmedAt);
+                }
+                else if (focusChanged || explicitInputChange)
+                {
+                    PostHide();
+                }
                 return;
             }
 
-            // Overlay is currently visible: follow live caret movement while typing
-            if (_overlay.Visible)
+            // Active follow while overlay is visible (stops automatically after HoldMs)
+            if (needFollow)
             {
+                _lastFollowTick = now;
                 RECT movedCaret;
                 CaretSource movedSource;
                 if (TryFollowCaret(tid, fg, hwndFocus, haveGti, gti, winRect, haveWin, haveLiveCand, liveCandCaret, out movedCaret, out movedSource))
                 {
+                    if (shiftTapTick != Volatile.Read(ref _shiftTapTick)) return;
                     if (haveWin && (movedSource == CaretSource.GuiInfo || movedSource == CaretSource.MsaaCaret))
-                        SaveWindowAnchor(fg, winRect, movedCaret, movedSource);
+                        SaveWindowAnchor(fg, winRect, dpi, movedCaret, movedSource);
 
+                    // A one-pixel move can cross a DPI boundary. A font/zoom change
+                    // can move only the lower edge of the caret.
                     if (movedSource != _shownSource ||
-                        Math.Abs(movedCaret.Left - _shownCaret.Left) > 2 ||
-                        Math.Abs(movedCaret.Top - _shownCaret.Top) > 2)
+                        movedCaret.Left != _shownCaret.Left || movedCaret.Top != _shownCaret.Top ||
+                        movedCaret.Right != _shownCaret.Right || movedCaret.Bottom != _shownCaret.Bottom)
                     {
-                        Show(movedCaret, movedSource);
+                        string label = capsNow ? "大" : (_state ?? "英");
+                        _shownCaret = movedCaret;
+                        _shownSource = movedSource;
+                        _followUntilTick = unchecked(now + HoldMs);
+                        PostShow(label, movedCaret, dpi);
                     }
                 }
             }
         }
 
+        UiaCaret EnsureUia()
+        {
+            if (!_uiaInitAttempted)
+            {
+                _uiaInitAttempted = true;
+                _uia = new UiaCaret();
+            }
+            return _uia;
+        }
+
         bool TryDirectCaret(
-            uint tid, IntPtr fg, IntPtr hwndFocus,
+            IntPtr fg, IntPtr hwndFocus,
             bool haveGti, GUITHREADINFO gti,
             RECT winRect, bool haveWin,
+            bool allowAccessibility,
             out RECT caret, out CaretSource source,
             out bool readonlyDoc, out bool nonEditableControl)
         {
@@ -386,7 +946,7 @@ namespace ImeCaretIndicator
             readonlyDoc = false;
             nonEditableControl = false;
 
-            // Tier 1: System caret (Win32 Edit, RichEdit, Scintilla, WinForms, Conhost, etc.)
+            // Tier 1: System caret (zero accessibility overhead, zero cross-process COM)
             if (haveGti && TrySystemCaret(gti, out caret) && InsideWindow(winRect, haveWin, caret))
             {
                 _lastGuiFocus = hwndFocus;
@@ -396,49 +956,21 @@ namespace ImeCaretIndicator
                 return true;
             }
 
-            // Tier 2: MSAA OBJID_CARET (Chromium, Edge, Chrome, VS Code, Electron)
-            if (TryCaretMsaa(hwndFocus, fg, out caret) && InsideWindow(winRect, haveWin, caret))
+            // Tier 2: MSAA OBJID_CARET (only when allowed; skips casual non-input clicks)
+            if (allowAccessibility && TryCaretMsaa(hwndFocus, fg, out caret) && InsideWindow(winRect, haveWin, caret))
             {
                 _hasLastGui = false;
                 source = CaretSource.MsaaCaret;
                 return true;
             }
 
-            // Tier 3: Native UIA 3.0 COM (Windows Terminal / OMP, WinUI 3, Word, WPF, Listary, accessible Qt/Web)
-            bool useCachedMiss = _uiaMissHwnd == fg && (DateTime.Now - _uiaMissAt).TotalSeconds < 3.0;
-            if (!useCachedMiss)
+            // A failed lookup belongs to this request, not the entire window: a terminal's
+            // tabs, command palette and text panes can all share one top-level HWND.
+            if (allowAccessibility && EnsureUia().TryProbe(fg, hwndFocus, out caret, out source, out readonlyDoc, out nonEditableControl) &&
+                !readonlyDoc && Native.InVirtualScreen(caret.Left, caret.Top) && InsideWindow(winRect, haveWin, caret))
             {
-                RECT uiaCaret;
-                CaretSource uiaSrc;
-                bool roDoc;
-                bool nonEdit;
-                if (_uia.TryProbe(fg, hwndFocus, out uiaCaret, out uiaSrc, out roDoc, out nonEdit))
-                {
-                    if (!roDoc && Native.InVirtualScreen(uiaCaret.Left, uiaCaret.Top) && InsideWindow(winRect, haveWin, uiaCaret))
-                    {
-                        _uiaMissHwnd = IntPtr.Zero;
-                        _hasLastGui = false;
-                        caret = uiaCaret;
-                        source = uiaSrc;
-                        return true;
-                    }
-                    readonlyDoc = roDoc;
-                    nonEditableControl = nonEdit;
-                }
-                else
-                {
-                    readonlyDoc = roDoc;
-                    nonEditableControl = nonEdit;
-                }
-                _uiaMissHwnd = fg;
-                _uiaMissAt = DateTime.Now;
-                _uiaMissReadOnly = readonlyDoc;
-                _uiaMissNonEditable = nonEditableControl;
-            }
-            else
-            {
-                readonlyDoc = _uiaMissReadOnly;
-                nonEditableControl = _uiaMissNonEditable;
+                _hasLastGui = false;
+                return true;
             }
 
             // GuiInfo false-negative hold while text is selected in classic Win32 controls
@@ -481,7 +1013,7 @@ namespace ImeCaretIndicator
 
             if (_shownSource == CaretSource.UiaSelection)
             {
-                if (_uia.TryTrackFocused(out caret) && Native.InVirtualScreen(caret.Left, caret.Top) && InsideWindow(winRect, haveWin, caret))
+                if (_uia != null && _uia.TryTrackFocused(out caret) && Native.InVirtualScreen(caret.Left, caret.Top) && InsideWindow(winRect, haveWin, caret))
                 {
                     source = CaretSource.UiaSelection;
                     return true;
@@ -489,8 +1021,6 @@ namespace ImeCaretIndicator
                 return false;
             }
 
-            // For fallback sources (ImeCandidate / Pointer / UiaEmptyEdit), always check if a real
-            // system/MSAA caret has appeared (e.g. Qt 5.15 creating its 2x2 caret on mouse-up or typing).
             if (haveGti && TrySystemCaret(gti, out caret) && InsideWindow(winRect, haveWin, caret))
             {
                 _lastGuiFocus = hwndFocus;
@@ -504,7 +1034,7 @@ namespace ImeCaretIndicator
                 source = CaretSource.MsaaCaret;
                 return true;
             }
-            if (_shownSource == CaretSource.UiaEmptyEdit)
+            if (_shownSource == CaretSource.UiaEmptyEdit && _uia != null)
             {
                 if (_uia.TryTrackFocused(out caret) && Native.InVirtualScreen(caret.Left, caret.Top) && InsideWindow(winRect, haveWin, caret))
                 {
@@ -512,7 +1042,6 @@ namespace ImeCaretIndicator
                     return true;
                 }
             }
-
             if (haveLiveCand && InsideWindow(winRect, haveWin, liveCandCaret))
             {
                 caret = liveCandCaret;
@@ -530,8 +1059,6 @@ namespace ImeCaretIndicator
             if (hwnd == IntPtr.Zero) return false;
             RECT rc = gti.rcCaret;
             if (rc.Right < rc.Left || rc.Bottom < rc.Top) return false;
-            // Filter Tk / self-managed placeholder (0,0) 0x0 or 1x1 caret,
-            // while preserving valid 0x0 / 2x2 real carets (e.g. Qt 5.15 QWindowsInputContext)
             if (rc.Left == 0 && rc.Top == 0 && (rc.Right - rc.Left) <= 1 && (rc.Bottom - rc.Top) <= 1) return false;
 
             POINT pt;
@@ -562,7 +1089,7 @@ namespace ImeCaretIndicator
         {
             caret = new RECT();
             if (hwnd == IntPtr.Zero) return false;
-            if (!Native.IsWindowResponsive(hwnd, 80)) return false;
+            if (!Native.IsWindowResponsive(hwnd, 60)) return false;
 
             object obj = null;
             try
@@ -576,7 +1103,6 @@ namespace ImeCaretIndicator
                 int role = Convert.ToInt32(acc.get_accRole(0));
                 if (role != 7 /*ROLE_SYSTEM_CARET*/) return false;
 
-                // Chromium / Electron marks unfocused stale carets with STATE_SYSTEM_INVISIBLE (0x8000)
                 try
                 {
                     int st = Convert.ToInt32(acc.get_accState(0));
@@ -589,7 +1115,6 @@ namespace ImeCaretIndicator
                 if (w < 0 || h < 0 || h > 180 || (w == 0 && h == 0)) return false;
                 if (x == 0 && y == 0) return false;
 
-                // Normalize small bitmap carets (e.g. Qt 5.15's 2x2 transparent caret) to line height
                 if (h < 8)
                 {
                     int fontH = Native.GetFontHeight(hwnd);
@@ -606,6 +1131,10 @@ namespace ImeCaretIndicator
             {
                 return false;
             }
+            finally
+            {
+                Native.ReleaseCom(obj);
+            }
         }
 
         static bool InsideWindow(RECT win, bool haveWin, RECT r)
@@ -616,7 +1145,7 @@ namespace ImeCaretIndicator
             return cx >= win.Left - 12 && cx <= win.Right + 12 && cy >= win.Top - 12 && cy <= win.Bottom + 12;
         }
 
-        void SaveWindowAnchor(IntPtr hwnd, RECT win, RECT caret, CaretSource source)
+        void SaveWindowAnchor(IntPtr hwnd, RECT win, int dpi, RECT caret, CaretSource source)
         {
             int winW = win.Right - win.Left;
             int winH = win.Bottom - win.Top;
@@ -629,7 +1158,8 @@ namespace ImeCaretIndicator
 
             int minDxLeft = dxLeft;
             WindowAnchor prev;
-            if (_anchors.TryGetValue(hwnd, out prev) && prev.FromBottom == fromBottom && Math.Abs(prev.DyEdge - dyEdge) < 90)
+            if (_anchors.TryGetValue(hwnd, out prev) && prev.Dpi == dpi &&
+                prev.FromBottom == fromBottom && Math.Abs(prev.DyEdge - dyEdge) < 90)
             {
                 minDxLeft = Math.Min(prev.MinDxLeft, dxLeft);
             }
@@ -641,10 +1171,9 @@ namespace ImeCaretIndicator
                 DyEdge = dyEdge,
                 FromBottom = fromBottom,
                 Height = Math.Max(14, Math.Min(64, caret.Bottom - caret.Top)),
-                WinW = winW,
-                WinH = winH,
+                Dpi = dpi,
                 Source = source,
-                UpdatedAt = DateTime.Now
+                UpdatedTick = Environment.TickCount
             };
             _anchors[hwnd] = anchor;
 
@@ -652,13 +1181,18 @@ namespace ImeCaretIndicator
             {
                 var dead = new List<IntPtr>();
                 IntPtr oldest = IntPtr.Zero;
-                DateTime oldestAt = DateTime.MaxValue;
+                int oldestAge = -1;
+                int now = Environment.TickCount;
                 foreach (var kv in _anchors)
                 {
                     if (!Native.IsWindow(kv.Key)) dead.Add(kv.Key);
-                    else if (kv.Value.UpdatedAt < oldestAt) { oldestAt = kv.Value.UpdatedAt; oldest = kv.Key; }
+                    else
+                    {
+                        int age = unchecked(now - kv.Value.UpdatedTick);
+                        if (age > oldestAge) { oldestAge = age; oldest = kv.Key; }
+                    }
                 }
-                foreach (var k in dead) _anchors.Remove(k);
+                for (int i = 0; i < dead.Count; i++) _anchors.Remove(dead[i]);
                 if (_anchors.Count > 24 && oldest != IntPtr.Zero) _anchors.Remove(oldest);
             }
         }
@@ -671,24 +1205,7 @@ namespace ImeCaretIndicator
             _anchors[hwnd] = a;
         }
 
-        void LogDiag(IntPtr fg, GUITHREADINFO gti, bool haveGti, bool stateChanged, bool capsChanged,
-            bool focusChanged, bool clickShow, bool clickReleasedIBeam, bool roDoc, bool nonEdit,
-            bool valid, CaretSource source, RECT caret)
-        {
-            try
-            {
-                string line = string.Format(
-                    "{0:HH:mm:ss.fff} fg=0x{1:X} cls={2} trig=[st={3} cap={4} foc={5} clk={6} ib={7}] gti=(ok={8} ch=0x{9:X} rc={10},{11},{12},{13}) uia=(ro={14} ne={15}) -> valid={16} src={17} caret={18},{19},{20},{21}\r\n",
-                    DateTime.Now, fg.ToInt64(), Native.GetWindowClassName(fg),
-                    stateChanged ? 1 : 0, capsChanged ? 1 : 0, focusChanged ? 1 : 0, clickShow ? 1 : 0, clickReleasedIBeam ? 1 : 0,
-                    haveGti ? 1 : 0, gti.hwndCaret.ToInt64(), gti.rcCaret.Left, gti.rcCaret.Top, gti.rcCaret.Right, gti.rcCaret.Bottom,
-                    roDoc ? 1 : 0, nonEdit ? 1 : 0, valid ? 1 : 0, source, caret.Left, caret.Top, caret.Right, caret.Bottom);
-                System.IO.File.AppendAllText(_diagPath, line);
-            }
-            catch { }
-        }
-
-        bool TryGetWindowAnchor(IntPtr hwnd, RECT win, out RECT caret, out CaretSource source)
+        bool TryGetWindowAnchor(IntPtr hwnd, RECT win, int dpi, out RECT caret, out CaretSource source)
         {
             caret = new RECT();
             source = CaretSource.None;
@@ -699,20 +1216,14 @@ namespace ImeCaretIndicator
             int winH = win.Bottom - win.Top;
             if (winW < 80 || winH < 80) return false;
 
-            int x = win.Left + a.DxLeft;
-            int top, bottom;
-            if (a.FromBottom)
-            {
-                bottom = win.Bottom - a.DyEdge;
-                top = bottom - a.Height;
-            }
-            else
-            {
-                top = win.Top + a.DyEdge;
-                bottom = top + a.Height;
-            }
+            // Always rescale from the original observation, not the last reconstruction.
+            double scale = (double)dpi / a.Dpi;
+            int x = win.Left + (int)Math.Round(a.DxLeft * scale);
+            int dy = (int)Math.Round(a.DyEdge * scale);
+            int height = (int)Math.Round(a.Height * scale);
+            int top = a.FromBottom ? win.Bottom - dy - height : win.Top + dy;
+            int bottom = top + height;
 
-            // Ensure the reconstructed anchor still lies inside the current window bounds
             if (x < win.Left - 8 || x > win.Right + 8 || top < win.Top - 8 || bottom > win.Bottom + 16)
                 return false;
             if (!Native.InVirtualScreen(x, top)) return false;
@@ -722,170 +1233,105 @@ namespace ImeCaretIndicator
             return true;
         }
 
-        void Show(RECT caret, CaretSource source)
+        void LogDiag(WakeReason reasons, IntPtr fg, GUITHREADINFO gti, bool haveGti, bool stateChanged, bool capsChanged,
+            bool focusChanged, bool clickShow, bool clickReleasedIBeam, bool roDoc, bool nonEdit,
+            bool valid, CaretSource source, RECT caret)
         {
-            int s = Native.GetPointMonitorDpi(caret.Right, caret.Bottom);
-            if (s < 72 || s > 480) s = _dpi;
-
-            bool caps = (Native.GetKeyState(0x14 /*VK_CAPITAL*/) & 1) != 0;
-            string label = caps ? "大" : (_state ?? "英");
-
-            int w = Math.Max(16, s * 22 / 96);
-            int h = Math.Max(16, s * 22 / 96);
-            int x = caret.Right + Math.Max(3, s * 6 / 96);
-            int y = caret.Bottom + Math.Max(3, s * 5 / 96);
-
-            IntPtr mon = Native.MonitorFromPoint(new POINT(x, y), 2 /*MONITOR_DEFAULTTONEAREST*/);
-            if (mon != IntPtr.Zero)
+            try
             {
-                var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
-                if (Native.GetMonitorInfo(mon, ref mi))
-                {
-                    RECT wa = mi.rcWork;
-                    if (x + w > wa.Right) x = wa.Right - w;
-                    if (y + h > wa.Bottom) y = wa.Bottom - h;
-                    if (x < wa.Left) x = wa.Left;
-                    if (y < wa.Top) y = wa.Top;
-                }
+                string line = string.Format(
+                    "{0:HH:mm:ss.fff} fg=0x{1:X} cls={2} trig=[st={3} cap={4} foc={5} clk={6} ib={7}] gti=(ok={8} ch=0x{9:X} rc={10},{11},{12},{13}) uia=(ro={14} ne={15}) -> valid={16} src={17} caret={18},{19},{20},{21} wake={22} rawRegistered={23} label={24}\r\n",
+                    DateTime.Now, fg.ToInt64(), Native.GetWindowClassName(fg),
+                    stateChanged ? 1 : 0, capsChanged ? 1 : 0, focusChanged ? 1 : 0, clickShow ? 1 : 0, clickReleasedIBeam ? 1 : 0,
+                    haveGti ? 1 : 0, gti.hwndCaret.ToInt64(), gti.rcCaret.Left, gti.rcCaret.Top, gti.rcCaret.Right, gti.rcCaret.Bottom,
+                    roDoc ? 1 : 0, nonEdit ? 1 : 0, valid ? 1 : 0, source, caret.Left, caret.Top, caret.Right, caret.Bottom,
+                    reasons, _rawKeyboard, _capsOn ? "大" : _state);
+                System.IO.File.AppendAllText(_diagPath, line);
             }
+            catch { }
+        }
 
-            bool fresh = !_overlay.Visible || _hiding;
-            _overlay.RenderAndPlace(label, x, y, w, h, s, fresh ? (byte)0 : (byte)240);
-            if (fresh)
+        void PostShow(string label, RECT caret, int fallbackDpi, bool immediate = false, long confirmedAt = 0)
+        {
+            if (_stopping) return;
+            _overlayActive = true;
+            int seq = Interlocked.Increment(ref _overlaySeq);
+            long started = confirmedAt == 0 ? 0 : Interlocked.Read(ref _diagShiftStart);
+            try
             {
+                _marshal.BeginInvoke((MethodInvoker)delegate
+                {
+                    if (_stopping || seq != Volatile.Read(ref _overlaySeq)) return;
+                    bool visible = _overlay.Visible && !_hiding;
+                    ShowUi(label, caret, fallbackDpi, immediate, visible);
+                    if (started != 0)
+                    {
+                        double ms = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                        double total = (System.Diagnostics.Stopwatch.GetTimestamp() - started) * ms;
+                        try
+                        {
+                            System.IO.File.AppendAllText(_diagPath, string.Format(CultureInfo.InvariantCulture,
+                                "{0:HH:mm:ss.fff} shift label={1} visible={2} confirmMs={3:F1} showMs={4:F1}\r\n",
+                                DateTime.Now, label, visible, (confirmedAt - started) * ms, total));
+                        }
+                        catch (System.IO.IOException) { }
+                        catch (UnauthorizedAccessException) { }
+                    }
+                });
+            }
+            catch { }
+        }
+
+        void PostHide()
+        {
+            if (_stopping) return;
+            _overlayActive = false;
+            int seq = Interlocked.Increment(ref _overlaySeq);
+            try
+            {
+                _marshal.BeginInvoke((MethodInvoker)delegate
+                {
+                    if (_stopping || seq != Volatile.Read(ref _overlaySeq)) return;
+                    HideUi();
+                });
+            }
+            catch { }
+        }
+
+        void ShowUi(string label, RECT caret, int fallbackDpi, bool immediate, bool visible)
+        {
+            if (immediate)
+            {
+                _fade.Stop();
                 _hiding = false;
-                StartFade(0, 240, 80);
+                _overlay.RenderAndPlace(label, caret, fallbackDpi, 240);
             }
-            _shownAt = DateTime.Now;
-            _shownCaret = caret;
-            _shownSource = source;
-            _tray.Text = "输入法：" + label;
-        }
-
-        IntPtr HandleKeyboard(int nCode, IntPtr wParam, IntPtr lParam)
-        {
-            if (nCode >= 0)
+            else
             {
-                int msg = wParam.ToInt32();
-                var k = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
-                int vk = (int)k.vkCode;
-                bool down = msg == 0x0100 || msg == 0x0104;
-                bool up = msg == 0x0101 || msg == 0x0105;
-
-                if (down)
+                byte alpha = !visible ? (byte)0 : (_fade.Enabled && _fadeTo == 240 ? _overlay.Alpha : (byte)240);
+                _overlay.RenderAndPlace(label, caret, fallbackDpi, alpha);
+                if (!visible)
                 {
-                    if (vk == 0xA0 || vk == 0xA1)
-                    {
-                        // Guard against key-repeat resetting _shiftDownAt while Shift is held
-                        if (!_shiftDown)
-                        {
-                            _shiftDown = true;
-                            _shiftDownAt = DateTime.Now;
-                            _shiftUsedOtherKey = false;
-                        }
-                    }
-                    else
-                    {
-                        if (_shiftDown) _shiftUsedOtherKey = true;
-
-                        if (vk == 0x14 /*VK_CAPITAL*/)
-                        {
-                            KickPoll(16);
-                        }
-                        else if (vk == 0x0D /*VK_RETURN*/)
-                        {
-                            // Submitting a chat message / starting a new line moves caret back to line start
-                            ResetAnchorToLineStart(_focus);
-                        }
-                        else if (vk == 0x20 /*VK_SPACE*/)
-                        {
-                            bool ctrl = (Native.GetAsyncKeyState(0x11) & 0x8000) != 0;
-                            bool win = (Native.GetAsyncKeyState(0x5B) & 0x8000) != 0 || (Native.GetAsyncKeyState(0x5C) & 0x8000) != 0;
-                            if (ctrl || win) KickPoll(25);
-                        }
-                    }
-                }
-                else if (up)
-                {
-                    if (vk == 0xA0 || vk == 0xA1)
-                    {
-                        bool wasDown = _shiftDown;
-                        _shiftDown = false;
-                        if (wasDown)
-                        {
-                            double held = (DateTime.Now - _shiftDownAt).TotalMilliseconds;
-                            if (held < 320 && !_shiftUsedOtherKey)
-                            {
-                                _stateBeforeShift = _state;
-                                _shiftUpAt = DateTime.Now;
-                                _pendingShiftFlip = _stateBeforeShift != null;
-                                KickPoll(20);
-                            }
-                            else if (_shiftUsedOtherKey)
-                            {
-                                bool alt = (Native.GetAsyncKeyState(0x12) & 0x8000) != 0;
-                                bool ctrl = (Native.GetAsyncKeyState(0x11) & 0x8000) != 0;
-                                if (alt || ctrl) KickPoll(25);
-                            }
-                        }
-                        _shiftUsedOtherKey = false;
-                    }
-                    else if (vk == 0x14 /*VK_CAPITAL*/)
-                    {
-                        KickPoll(16);
-                    }
+                    _hiding = false;
+                    StartFade(0, 240, 80);
                 }
             }
-            return Native.CallNextHookEx(_kbdHook, nCode, wParam, lParam);
-        }
+            _hideTimer.Stop();
+            _hideTimer.Start();
 
-        IntPtr HandleMouse(int nCode, IntPtr wParam, IntPtr lParam)
-        {
-            if (nCode >= 0)
+            string trayText = "输入法：" + label;
+            if (!string.Equals(_lastTrayText, trayText, StringComparison.Ordinal))
             {
-                int msg = wParam.ToInt32();
-                if (msg == 0x0201 /*WM_LBUTTONDOWN*/ || msg == 0x0202 /*WM_LBUTTONUP*/)
-                {
-                    var m = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
-                    IntPtr under = Native.WindowFromPoint(m.pt);
-                    IntPtr root = under != IntPtr.Zero ? Native.GetAncestor(under, 2 /*GA_ROOT*/) : IntPtr.Zero;
-                    if (root == IntPtr.Zero) root = under;
-
-                    bool isIBeam = Native.IsIBeamCursor();
-                    _clickPending = true;
-                    _clickRootHwnd = root;
-                    _clickAt = DateTime.Now;
-
-                    if (msg == 0x0201)
-                    {
-                        _clickReleased = false;
-                        _clickWasIBeam = isIBeam;
-                        // Immediate check for controls that move their real caret on mousedown (Win32/Chromium/WT)
-                        KickPoll(30);
-                    }
-                    else
-                    {
-                        _clickReleased = true;
-                        _clickWasIBeam = _clickWasIBeam || isIBeam;
-                        // Re-check after mouse-up so Qt 5.15 RequestSoftwareInputPanel (CreateCaret/SetCaretPos) has fired
-                        KickPoll(40);
-                    }
-                }
+                _lastTrayText = trayText;
+                _tray.Text = trayText;
             }
-            return Native.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
         }
 
-        void KickPoll(int delayMs)
+        void HideUi()
         {
-            _kick.Stop();
-            _kick.Interval = Math.Max(10, delayMs);
-            _kick.Start();
-        }
-
-        void Hide()
-        {
-            if (!_overlay.Visible) return;
-            if (_hiding) return;
+            _hideTimer.Stop();
+            _overlayActive = false;
+            if (!_overlay.Visible || _hiding) return;
             _hiding = true;
             StartFade(240, 0, 150);
         }
@@ -895,14 +1341,14 @@ namespace ImeCaretIndicator
             _fadeFrom = from;
             _fadeTo = to;
             _fadeMs = Math.Max(1, ms);
-            _fadeStart = DateTime.Now;
+            _fadeStartTick = Environment.TickCount;
             _fade.Start();
         }
 
         void FadeTick(object sender, EventArgs e)
         {
-            double t = (DateTime.Now - _fadeStart).TotalMilliseconds / _fadeMs;
-            if (t >= 1)
+            double t = unchecked(Environment.TickCount - _fadeStartTick) / (double)_fadeMs;
+            if (t >= 1.0)
             {
                 _fade.Stop();
                 _overlay.SetAlpha((byte)_fadeTo);
@@ -913,8 +1359,36 @@ namespace ImeCaretIndicator
                 }
                 return;
             }
+            if (t < 0) t = 0;
             int a = _fadeFrom + (int)((_fadeTo - _fadeFrom) * t);
             _overlay.SetAlpha((byte)Math.Max(0, Math.Min(255, a)));
+        }
+
+        static Icon MakeIcon()
+        {
+            using (var bmp = new Bitmap(32, 32))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                using (var b = new SolidBrush(Color.FromArgb(34, 34, 36)))
+                using (var path = Overlay.RoundedRect(1f, 1f, 30f, 30f, 8f))
+                    g.FillPath(b, path);
+                using (var f = new Font("Segoe UI", 21f, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (var tb = new SolidBrush(Color.White))
+                using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                    g.DrawString("T", f, tb, new RectangleF(0, 1, 32, 31), sf);
+                IntPtr hIcon = bmp.GetHicon();
+                try
+                {
+                    using (var tmp = Icon.FromHandle(hIcon))
+                        return (Icon)tmp.Clone();
+                }
+                finally
+                {
+                    Native.DestroyIcon(hIcon);
+                }
+            }
         }
 
         bool IsAutoStartOn()
@@ -947,16 +1421,27 @@ namespace ImeCaretIndicator
 
         void ExitApp()
         {
-            _poll.Stop();
-            _kick.Stop();
+            _stopping = true;
             _fade.Stop();
-            _candidates.Dispose();
-            _uia.Dispose();
-            if (_kbdHook != IntPtr.Zero) { Native.UnhookWindowsHookEx(_kbdHook); _kbdHook = IntPtr.Zero; }
-            if (_mouseHook != IntPtr.Zero) { Native.UnhookWindowsHookEx(_mouseHook); _mouseHook = IntPtr.Zero; }
+            _hideTimer.Stop();
+
+            if (_hookForeground != IntPtr.Zero) { Native.UnhookWinEvent(_hookForeground); _hookForeground = IntPtr.Zero; }
+            if (_hookCapture != IntPtr.Zero) { Native.UnhookWinEvent(_hookCapture); _hookCapture = IntPtr.Zero; }
+            if (_hookFocus != IntPtr.Zero) { Native.UnhookWinEvent(_hookFocus); _hookFocus = IntPtr.Zero; }
+            if (_hookShow != IntPtr.Zero) { Native.UnhookWinEvent(_hookShow); _hookShow = IntPtr.Zero; }
+
+            if (_kbdThreadId != 0) Native.PostThreadMessage(_kbdThreadId, 0x0012 /*WM_QUIT*/, IntPtr.Zero, IntPtr.Zero);
+            if (_kbdThread != null) _kbdThread.Join(500);
+
+            _wakeEvent.Set();
+            if (_workerThread != null) _workerThread.Join(500);
+
             _overlay.Dispose();
             _tray.Visible = false;
             _tray.Dispose();
+            _marshal.Dispose();
+            _wakeEvent.Dispose();
+            _kbdReady.Dispose();
             ExitThread();
         }
     }
@@ -967,15 +1452,7 @@ namespace ImeCaretIndicator
         const int IMC_GETCONVERSIONMODE = 0x0001;
         const int IMC_GETOPENSTATUS = 0x0005;
         const int LANG_CHINESE = 0x04;
-        // Valid Chinese IME conversion bits: NATIVE(0x1) | FULLSHAPE(0x8) | SOFTKBD(0x80) | SYMBOL(0x400)
         const long ChineseAllowedMask = 0x0489L;
-
-        public static bool IsChineseLayout(uint tid)
-        {
-            IntPtr hkl = Native.GetKeyboardLayout(tid);
-            int langId = (int)((long)hkl & 0xFFFF);
-            return (langId & 0x3FF) == LANG_CHINESE;
-        }
 
         public static bool HasImeContext(IntPtr fg, IntPtr hwndFocus)
         {
@@ -983,13 +1460,13 @@ namespace ImeCaretIndicator
             return fg != IntPtr.Zero && Native.ImmGetDefaultIMEWnd(fg) != IntPtr.Zero;
         }
 
-        public static string Query(IntPtr fg, IntPtr hwndFocus, uint tid, out bool isChineseLayout)
+        public static string Query(IntPtr fg, IntPtr hwndFocus, uint tid)
         {
-            isChineseLayout = false;
             try
             {
-                isChineseLayout = IsChineseLayout(tid);
-                if (!isChineseLayout) return "英";
+                IntPtr layout = Native.GetKeyboardLayout(tid);
+                if (layout == IntPtr.Zero) return null;
+                if ((layout.ToInt64() & 0x3FF) != LANG_CHINESE) return "英";
 
                 IntPtr ime = hwndFocus != IntPtr.Zero ? Native.ImmGetDefaultIMEWnd(hwndFocus) : IntPtr.Zero;
                 string res = QueryImeWindow(ime);
@@ -1002,7 +1479,8 @@ namespace ImeCaretIndicator
                         return QueryImeWindow(imeFg);
                 }
 
-                return ime == IntPtr.Zero ? "英" : null;
+                // A missing IMM window during a Chinese TSF transition is not an English reading.
+                return null;
             }
             catch
             {
@@ -1015,7 +1493,6 @@ namespace ImeCaretIndicator
             if (ime == IntPtr.Zero) return null;
             long open;
             if (!SendControl(ime, IMC_GETOPENSTATUS, out open)) return null;
-            // Must check open status first: WeChat/CUAS keeps NATIVE bit set even in English mode
             if (open == 0) return "英";
 
             long conv;
@@ -1027,7 +1504,7 @@ namespace ImeCaretIndicator
         static bool SendControl(IntPtr ime, int command, out long value)
         {
             IntPtr result;
-            IntPtr ok = Native.SendMessageTimeout(ime, WM_IME_CONTROL, new IntPtr(command), IntPtr.Zero, 0x0002 /*SMTO_ABORTIFHUNG*/, 60, out result);
+            IntPtr ok = Native.SendMessageTimeout(ime, WM_IME_CONTROL, new IntPtr(command), IntPtr.Zero, 0x0002 /*SMTO_ABORTIFHUNG*/, 40, out result);
             if (ok == IntPtr.Zero) { value = 0; return false; }
             value = result.ToInt64();
             return true;
@@ -1035,42 +1512,24 @@ namespace ImeCaretIndicator
     }
 
     /// <summary>
-    /// Passively tracks live IME candidate windows (WeType, Microsoft Pinyin, Sogou, Rime/Weasel, etc.)
-    /// via a low-overhead EVENT_OBJECT_SHOW hook + cached HWND fast checks.
+    /// Event-fed tracker for live IME candidate windows (zero periodic EnumWindows).
     /// </summary>
-    sealed class CandidateTracker : IDisposable
+    sealed class CandidateTracker
     {
-        readonly uint _selfPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
-        readonly List<IntPtr> _known = new List<IntPtr>();
-        IntPtr _winEventHook = IntPtr.Zero;
-        Native.WinEventDelegate _winEventProc;
-        DateTime _lastEnumAt = DateTime.MinValue;
+        readonly List<IntPtr> _known = new List<IntPtr>(8);
 
-        public void Start()
-        {
-            _winEventProc = OnWinEvent;
-            // EVENT_OBJECT_SHOW (0x8002) only: zero mouse-move overhead
-            _winEventHook = Native.SetWinEventHook(0x8002, 0x8002, IntPtr.Zero, _winEventProc, 0, 0, 0x0002 /*WINEVENT_SKIPOWNPROCESS*/);
-        }
+        public bool HasKnown { get { return _known.Count > 0; } }
 
-        void OnWinEvent(IntPtr hook, uint evt, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
+        public void Remember(IntPtr hwnd)
         {
-            if (idObject != 0 /*OBJID_WINDOW*/ || hwnd == IntPtr.Zero) return;
-            if (IsCandidateClass(hwnd)) Remember(hwnd);
-        }
-
-        void Remember(IntPtr hwnd)
-        {
-            if (_known.Contains(hwnd)) return;
+            if (hwnd == IntPtr.Zero || _known.Contains(hwnd)) return;
             _known.Add(hwnd);
             if (_known.Count > 16) _known.RemoveAt(0);
         }
 
-        public bool TryGetLiveCaret(IntPtr fg, RECT fgRect, bool haveFgRect, int dpi, out RECT caret)
+        public bool TryGetLiveCaret(RECT fgRect, bool haveFgRect, int dpi, out RECT caret)
         {
             caret = new RECT();
-
-            // 1) Fast path: check already-discovered candidate HWNDs (~1 microsecond)
             for (int i = _known.Count - 1; i >= 0; i--)
             {
                 IntPtr h = _known[i];
@@ -1078,71 +1537,15 @@ namespace ImeCaretIndicator
                 RECT r;
                 if (TryValidateCandidateWindow(h, fgRect, haveFgRect, out r))
                 {
-                    caret = CaretFromCandidateRect(r, fgRect, haveFgRect, dpi);
+                    int candidateDpi = Native.GetPointMonitorDpi(r.Left, r.Top, dpi);
+                    caret = CaretFromCandidateRect(r, fgRect, haveFgRect, candidateDpi);
                     return true;
                 }
             }
-
-            // 2) Throttled discovery scan (at most every 300ms) in case a candidate window existed before startup
-            if ((DateTime.Now - _lastEnumAt).TotalMilliseconds < 300) return false;
-            _lastEnumAt = DateTime.Now;
-
-            RECT found = new RECT();
-            IntPtr foundHwnd = IntPtr.Zero;
-            Native.EnumWindows(delegate(IntPtr h, IntPtr l)
-            {
-                if (!Native.IsWindowVisible(h)) return true;
-                if (!IsCandidateClass(h)) return true;
-                RECT r;
-                if (!TryValidateCandidateWindow(h, fgRect, haveFgRect, out r)) return true;
-                found = r;
-                foundHwnd = h;
-                return false;
-            }, IntPtr.Zero);
-
-            if (foundHwnd != IntPtr.Zero)
-            {
-                Remember(foundHwnd);
-                caret = CaretFromCandidateRect(found, fgRect, haveFgRect, dpi);
-                return true;
-            }
             return false;
         }
 
-        bool IsCandidateClass(IntPtr hwnd)
-        {
-            uint pid;
-            Native.GetWindowThreadProcessId(hwnd, out pid);
-            if (pid == 0 || pid == _selfPid) return false;
-
-            string cls = Native.GetWindowClassName(hwnd);
-            if (string.IsNullOrEmpty(cls)) return false;
-
-            // Skip drop-shadow / decoration sibling windows (e.g. WeType.NativeCandidate.Decoration.v2)
-            if (cls.IndexOf("Decoration", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                cls.IndexOf("Shadow", StringComparison.OrdinalIgnoreCase) >= 0)
-                return false;
-
-            if (cls.IndexOf("Candidate", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                cls.IndexOf("Weasel", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                cls.IndexOf("IMECand", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                cls.IndexOf("CandWnd", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                cls.IndexOf("TSF_Cand", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                cls.IndexOf("SogouPY", StringComparison.OrdinalIgnoreCase) >= 0)
-                return true;
-
-            if (cls.Equals("Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase))
-            {
-                string title = Native.GetWindowTitle(hwnd);
-                if (title.IndexOf("Text Input", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    title.IndexOf("输入", StringComparison.OrdinalIgnoreCase) >= 0)
-                    return true;
-            }
-
-            return false;
-        }
-
-        bool TryValidateCandidateWindow(IntPtr hwnd, RECT fgRect, bool haveFgRect, out RECT rect)
+        static bool TryValidateCandidateWindow(IntPtr hwnd, RECT fgRect, bool haveFgRect, out RECT rect)
         {
             rect = new RECT();
             if (!Native.IsWindowVisible(hwnd)) return false;
@@ -1169,11 +1572,9 @@ namespace ImeCaretIndicator
             int gap = Math.Max(2, dpi * 4 / 96);
             int x = cand.Left;
 
-            // Default: candidate bar sits just below the composition caret
             int top = cand.Top - lineH - gap;
             int bottom = cand.Top - gap;
 
-            // If placing above the candidate bar would leave the window top, candidate flipped above the caret
             if (haveFgRect && top < fgRect.Top && (cand.Bottom + gap + lineH <= fgRect.Bottom + 16))
             {
                 top = cand.Bottom + gap;
@@ -1188,20 +1589,11 @@ namespace ImeCaretIndicator
 
             return new RECT(x, top, x + 1, bottom);
         }
-
-        public void Dispose()
-        {
-            if (_winEventHook != IntPtr.Zero)
-            {
-                Native.UnhookWinEvent(_winEventHook);
-                _winEventHook = IntPtr.Zero;
-            }
-        }
     }
 
     /// <summary>
-    /// Native UI Automation 3.0 COM caret detector (CUIAutomation8 + 150ms transaction timeout).
-    /// Covers Windows Terminal (TermControl / OMP), WinUI 3, Notepad, Word, WPF, Listary, and accessible Qt/Web.
+    /// Native UI Automation 3.0 COM caret detector running strictly on the MTA worker thread,
+    /// with deterministic COM object release and tight timeouts (120ms).
     /// </summary>
     sealed class UiaCaret : IDisposable
     {
@@ -1241,7 +1633,7 @@ namespace ImeCaretIndicator
         {
             try
             {
-                object obj = null;
+                object obj;
                 try { obj = new CUIAutomation8(); }
                 catch { obj = new CUIAutomation(); }
 
@@ -1249,8 +1641,8 @@ namespace ImeCaretIndicator
                 var uia2 = obj as IUIAutomation2;
                 if (uia2 != null)
                 {
-                    uia2.put_ConnectionTimeout(250);
-                    uia2.put_TransactionTimeout(250);
+                    uia2.put_ConnectionTimeout(120);
+                    uia2.put_TransactionTimeout(120);
                 }
                 if (_uia != null)
                 {
@@ -1271,7 +1663,7 @@ namespace ImeCaretIndicator
             readonlyDoc = false;
             nonEditableControl = false;
             if (_uia == null) return false;
-            if (!Native.IsWindowResponsive(fg, 80)) return false;
+            if (!Native.IsWindowResponsive(fg, 60)) return false;
 
             IUIAutomationElement focused = null;
             try
@@ -1285,26 +1677,35 @@ namespace ImeCaretIndicator
                     return false;
                 }
 
-                // 1) Try focused element and up to 3 non-Window ancestors for TextPattern2 / TextPattern
                 IUIAutomationElement cur = focused;
                 for (int depth = 0; cur != null && depth < 4; depth++)
                 {
                     int curCt = depth == 0 ? ct : GetControlType(cur);
-                    if (depth > 0 && curCt == CT_Window) break;
+                    if (depth > 0 && curCt == CT_Window)
+                    {
+                        Native.ReleaseCom(cur);
+                        cur = null;
+                        break;
+                    }
 
                     if (TryCaretFromTextElement(cur, out caret))
                     {
+                        if (depth > 0) Native.ReleaseCom(cur);
                         source = CaretSource.UiaSelection;
                         return true;
                     }
 
-                    if (_walker == null) break;
                     IUIAutomationElement parent = null;
-                    int hr = _walker.GetParentElement(cur, out parent);
-                    cur = (hr == 0) ? parent : null;
+                    if (_walker != null)
+                    {
+                        int hr = _walker.GetParentElement(cur, out parent);
+                        if (hr != 0) parent = null;
+                    }
+                    if (depth > 0) Native.ReleaseCom(cur);
+                    cur = parent;
                 }
+                if (cur != null && !ReferenceEquals(cur, focused)) Native.ReleaseCom(cur);
 
-                // 2) Universal empty editable control fallback (empty Edit, writable Document, or TextPattern ComboBox)
                 if (TryEmptyEditableElement(focused, ct, hwndFocus, out caret))
                 {
                     source = CaretSource.UiaEmptyEdit;
@@ -1318,11 +1719,12 @@ namespace ImeCaretIndicator
             {
                 return false;
             }
+            finally
+            {
+                Native.ReleaseCom(focused);
+            }
         }
 
-        /// <summary>
-        /// Fast focused-only check used while the overlay is already visible to follow typing in WT/WinUI/Word.
-        /// </summary>
         public bool TryTrackFocused(out RECT caret)
         {
             caret = new RECT();
@@ -1337,6 +1739,10 @@ namespace ImeCaretIndicator
             {
                 return false;
             }
+            finally
+            {
+                Native.ReleaseCom(focused);
+            }
         }
 
         static bool TryCaretFromTextElement(IUIAutomationElement el, out RECT caret)
@@ -1349,7 +1755,6 @@ namespace ImeCaretIndicator
 
             try
             {
-                // Prefer TextPattern2::GetCaretRange when the provider supports it
                 if (el.GetCurrentPattern(UIA_TextPattern2Id, out pat2Obj) == 0 && pat2Obj != null)
                 {
                     var tp2 = pat2Obj as IUIAutomationTextPattern2;
@@ -1362,7 +1767,6 @@ namespace ImeCaretIndicator
                     }
                 }
 
-                // Fallback to TextPattern::GetSelection (Windows Terminal, WinUI, Qt, Listary, etc.)
                 if (range == null && el.GetCurrentPattern(UIA_TextPatternId, out pat1Obj) == 0 && pat1Obj != null)
                 {
                     var tp1 = pat1Obj as IUIAutomationTextPattern;
@@ -1385,20 +1789,25 @@ namespace ImeCaretIndicator
             {
                 return false;
             }
+            finally
+            {
+                Native.ReleaseCom(range);
+                Native.ReleaseCom(sel);
+                Native.ReleaseCom(pat1Obj);
+                Native.ReleaseCom(pat2Obj);
+            }
         }
 
         static bool TryRectFromRange(IUIAutomationTextRange range, out RECT caret)
         {
             caret = new RECT();
 
-            // Check whether range is degenerate (zero-length caret vs highlighted selection)
             int endCmp = 1;
             bool isDegenerate = (range.CompareEndpoints(0 /*Start*/, range, 1 /*End*/, out endCmp) == 0 && endCmp == 0);
 
             int l, t, w, h;
             if (ExtractRect(range, true, out l, out t, out w, out h))
             {
-                // Guard against broken web contenteditable providers returning the whole 800px box for a 0-length caret
                 if (!(isDegenerate && w > Math.Max(h * 3, 60)))
                 {
                     int x = (isDegenerate && w > 4) ? l : (l + w);
@@ -1407,41 +1816,50 @@ namespace ImeCaretIndicator
                 }
             }
 
-            // Standard UIA / NVDA / Windows Terminal path: degenerate range returns empty rects;
-            // expand by one Character unit and compare endpoints to pick left vs right edge.
-            IUIAutomationTextRange forward;
-            if (range.Clone(out forward) == 0 && forward != null)
+            IUIAutomationTextRange forward = null;
+            try
             {
-                if (forward.ExpandToEnclosingUnit(0 /*TextUnit_Character*/) == 0 &&
-                    ExtractRect(forward, false, out l, out t, out w, out h) &&
-                    w <= Math.Max(h * 4, 140))
+                if (range.Clone(out forward) == 0 && forward != null)
                 {
-                    int diff;
-                    if (forward.CompareEndpoints(0 /*Start*/, range, 0 /*Start*/, out diff) == 0)
+                    if (forward.ExpandToEnclosingUnit(0 /*TextUnit_Character*/) == 0 &&
+                        ExtractRect(forward, false, out l, out t, out w, out h) &&
+                        w <= Math.Max(h * 4, 140))
                     {
-                        // diff == 0: standard providers (WT/WinUI) expand forward from caret -> left edge
-                        // diff != 0: providers (Qt/WeChat) expand backward to preceding char -> right edge
-                        int x = (diff == 0) ? l : (l + w);
+                        int diff;
+                        if (forward.CompareEndpoints(0 /*Start*/, range, 0 /*Start*/, out diff) == 0)
+                        {
+                            int x = (diff == 0) ? l : (l + w);
+                            caret = new RECT(x, t, x + 1, t + h);
+                            return true;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                Native.ReleaseCom(forward);
+            }
+
+            IUIAutomationTextRange backward = null;
+            try
+            {
+                if (range.Clone(out backward) == 0 && backward != null)
+                {
+                    int moved;
+                    if (backward.MoveEndpointByUnit(0 /*Start*/, 0 /*TextUnit_Character*/, -1, out moved) == 0 &&
+                        moved < 0 &&
+                        ExtractRect(backward, true, out l, out t, out w, out h) &&
+                        w <= Math.Max(h * 4, 140))
+                    {
+                        int x = l + w;
                         caret = new RECT(x, t, x + 1, t + h);
                         return true;
                     }
                 }
             }
-
-            // Caret at end of text where forward character expansion is empty: step Start back 1 char -> right edge
-            IUIAutomationTextRange backward;
-            if (range.Clone(out backward) == 0 && backward != null)
+            finally
             {
-                int moved;
-                if (backward.MoveEndpointByUnit(0 /*Start*/, 0 /*TextUnit_Character*/, -1, out moved) == 0 &&
-                    moved < 0 &&
-                    ExtractRect(backward, true, out l, out t, out w, out h) &&
-                    w <= Math.Max(h * 4, 140))
-                {
-                    int x = l + w;
-                    caret = new RECT(x, t, x + 1, t + h);
-                    return true;
-                }
+                Native.ReleaseCom(backward);
             }
 
             return false;
@@ -1457,11 +1875,9 @@ namespace ImeCaretIndicator
             try
             {
                 bool hasTextPattern = (focused.GetCurrentPattern(UIA_TextPatternId, out tpObj) == 0 && tpObj != null);
-                // Also support rich contenteditable inputs exposing role="combobox" (with TextPattern)
                 if (!eligible && ct == CT_ComboBox && hasTextPattern) eligible = true;
                 if (!eligible) return false;
 
-                // Conservative mode: only anchor empty edit when explicitly confirmed writable (not read-only)
                 if (ElementIsReadOnly(focused, true)) return false;
 
                 if (hasTextPattern)
@@ -1498,6 +1914,11 @@ namespace ImeCaretIndicator
             catch
             {
                 return false;
+            }
+            finally
+            {
+                Native.ReleaseCom(doc);
+                Native.ReleaseCom(tpObj);
             }
         }
 
@@ -1560,6 +1981,12 @@ namespace ImeCaretIndicator
             {
                 return defaultReadOnly;
             }
+            finally
+            {
+                Native.ReleaseCom(doc);
+                Native.ReleaseCom(tpObj);
+                Native.ReleaseCom(vpObj);
+            }
         }
 
         static bool IsClearlyNonEditableControl(int ct)
@@ -1593,11 +2020,12 @@ namespace ImeCaretIndicator
 
         public void Dispose()
         {
+            Native.ReleaseCom(_walker);
+            Native.ReleaseCom(_uia);
             _walker = null;
             _uia = null;
         }
 
-        // Exact Windows SDK UIAutomationClient.h COM interface definitions (verified slot-by-slot)
         [ComImport, Guid("E22AD333-B25F-460C-83D0-0581107395C9")]
         class CUIAutomation8 { }
 
@@ -1616,7 +2044,6 @@ namespace ImeCaretIndicator
         [ComImport, Guid("34723AFF-0C9D-49D0-9896-7AB52DF8CD8A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface IUIAutomation2
         {
-            // 55 inherited IUIAutomation slots (0..54)
             void _00(); void _01(); void _02(); void _03(); void _04();
             void _05(); void _06(); void _07(); void _08(); void _09();
             void _10(); void _11(); void _12(); void _13(); void _14();
@@ -1628,7 +2055,6 @@ namespace ImeCaretIndicator
             void _40(); void _41(); void _42(); void _43(); void _44();
             void _45(); void _46(); void _47(); void _48(); void _49();
             void _50(); void _51(); void _52(); void _53(); void _54();
-            // IUIAutomation2 slots (55..60)
             [PreserveSig] int get_AutoSetFocus(out int autoSetFocus);
             [PreserveSig] int put_AutoSetFocus(int autoSetFocus);
             [PreserveSig] int get_ConnectionTimeout(out uint timeout);
@@ -1714,7 +2140,59 @@ namespace ImeCaretIndicator
         }
     }
 
-    sealed class Overlay : IDisposable
+    // Screen geometry is physical pixels. Only the WPF drawing uses device-independent units.
+    struct BadgeLayout : IEquatable<BadgeLayout>
+    {
+        public readonly string Text;
+        public readonly int Dpi, Em, Edge, Margin;
+        public int Size { get { return Edge + 2 * Margin; } }
+
+        public BadgeLayout(string text, int dpi, int pixelsPerInch, int textScale, RECT work)
+        {
+            Text = text;
+            Dpi = dpi; // WPF and the caret still use the effective Windows DPI.
+
+            // Aim for a quarter-inch badge. Bound the correction relative to the
+            // user's Windows scale; apply accessibility text enlargement afterwards.
+            double edgePixels = 22 * dpi / 96.0;
+            if (pixelsPerInch > 0)
+                edgePixels = Math.Max(edgePixels / 1.25, Math.Min(edgePixels * 1.25, pixelsPerInch / 4.0));
+            edgePixels *= textScale / 100.0;
+
+            int available = Math.Min(work.Right - work.Left, work.Bottom - work.Top);
+            int maxEdge = (int)((available - 1) * 22.0 / 38);
+            Edge = Math.Max(20, Math.Min(maxEdge, (int)Math.Round(edgePixels, MidpointRounding.AwayFromZero)));
+            Em = (int)Math.Round(Edge * 13.0 / 22, MidpointRounding.AwayFromZero);
+            Margin = (int)Math.Round(Edge * 8.0 / 22);
+        }
+
+        public POINT Position(RECT caret, RECT work)
+        {
+            return new POINT(
+                PlaceAxis(caret.Left, caret.Right, work.Left, work.Right, (Edge * 6 + 11) / 22),
+                PlaceAxis(caret.Top, caret.Bottom, work.Top, work.Bottom, (Edge * 5 + 11) / 22));
+        }
+
+        int PlaceAxis(int start, int end, int low, int high, int gap)
+        {
+            int pos = end + gap - Margin;
+            if (pos + Size > high) pos = start - gap - Edge - Margin;
+            return Math.Max(low, Math.Min(pos, high - Size));
+        }
+
+        public bool Equals(BadgeLayout other)
+        {
+            return Dpi == other.Dpi && Em == other.Em && Edge == other.Edge && Text == other.Text;
+        }
+
+        public override bool Equals(object obj) { return obj is BadgeLayout && Equals((BadgeLayout)obj); }
+        public override int GetHashCode()
+        {
+            unchecked { return ((Text.GetHashCode() * 397 ^ Dpi) * 397 ^ Em) * 397 ^ Edge; }
+        }
+    }
+
+    sealed class Overlay : NativeWindow, IDisposable
     {
         const int WS_POPUP = unchecked((int)0x80000000);
         const int WS_EX_LAYERED = 0x00080000;
@@ -1725,17 +2203,27 @@ namespace ImeCaretIndicator
         const int SW_HIDE = 0;
         const uint SWP_NOACTIVATE = 0x0010;
         const uint SWP_SHOWWINDOW = 0x0040;
+        const uint SWP_NOSIZE = 0x0001;
+        const uint SWP_NOMOVE = 0x0002;
         const int ULW_ALPHA = 2;
 
+        const int WM_SETTINGCHANGE = 0x001A, WM_DISPLAYCHANGE = 0x007E, WM_DPICHANGED = 0x02E0;
+        const int RefreshLayout = 0x8001; // WM_APP + 1
+
         static readonly Native.WndProc Proc = Native.DefWindowProc;
-        IntPtr _hwnd;
-        Bitmap _cache;
-        string _cacheText;
-        int _cacheDpi, _cacheInnerW, _cacheInnerH;
-        int _cacheX, _cacheY, _cacheW, _cacheH;
+        readonly Dictionary<BadgeLayout, IntPtr> _surfaces = new Dictionary<BadgeLayout, IntPtr>();
+        IntPtr _memDc, _bitmap;
+        BadgeLayout _layout;
+        POINT _position;
+        RECT _caret;
+        int _textScale;
+        IntPtr _densityMonitor;
+        int _pixelsPerInch;
+        bool _refreshQueued;
         byte _alpha = 255;
 
-        public bool Visible { get { return _hwnd != IntPtr.Zero && Native.IsWindowVisible(_hwnd); } }
+        public byte Alpha { get { return _alpha; } }
+        public bool Visible { get { return Handle != IntPtr.Zero && Native.IsWindowVisible(Handle); } }
 
         public Overlay()
         {
@@ -1748,135 +2236,197 @@ namespace ImeCaretIndicator
             };
             Native.RegisterClassEx(ref wc);
 
-            _hwnd = Native.CreateWindowEx(
+            AssignHandle(Native.CreateWindowEx(
                 WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
                 "ImeCaretIndicatorOverlay", "", WS_POPUP, 0, 0, 1, 1,
-                IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
+                IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero));
+            _memDc = Native.CreateCompatibleDC(IntPtr.Zero);
         }
 
-        public static GraphicsPath Rounded(Rectangle r, int radius)
+        protected override void WndProc(ref Message m)
+        {
+            switch (m.Msg)
+            {
+                case WM_SETTINGCHANGE:
+                    _textScale = 0;
+                    goto case WM_DISPLAYCHANGE;
+                case WM_DPICHANGED:
+                case WM_DISPLAYCHANGE:
+                    _densityMonitor = IntPtr.Zero;
+                    // A move in UpdateLayeredWindow can synchronously report a new DPI.
+                    // Reflow after that call, without restarting the fade or the hold timer.
+                    if (!_refreshQueued && Visible)
+                        _refreshQueued = Native.PostMessage(Handle, RefreshLayout, IntPtr.Zero, IntPtr.Zero);
+                    break;
+                case RefreshLayout:
+                    _refreshQueued = false;
+                    if (Visible && _bitmap != IntPtr.Zero)
+                        RenderAndPlace(_layout.Text, _caret, _layout.Dpi, _alpha);
+                    return;
+            }
+            base.WndProc(ref m);
+        }
+
+        static int ReadTextScale()
+        {
+            object value = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Accessibility", "TextScaleFactor", 100);
+            return value is int ? Math.Max(100, Math.Min(225, (int)value)) : 100;
+        }
+
+        public static GraphicsPath RoundedRect(float x, float y, float w, float h, float radius)
         {
             var p = new GraphicsPath();
-            int d = Math.Max(1, radius * 2);
-            p.AddArc(r.X, r.Y, d, d, 180, 90);
-            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            float d = Math.Max(1f, radius * 2f);
+            if (d > w) d = w;
+            if (d > h) d = h;
+            p.AddArc(x, y, d, d, 180f, 90f);
+            p.AddArc(x + w - d, y, d, d, 270f, 90f);
+            p.AddArc(x + w - d, y + h - d, d, d, 0f, 90f);
+            p.AddArc(x, y + h - d, d, d, 90f, 90f);
             p.CloseFigure();
             return p;
         }
 
-        public void RenderAndPlace(string text, int x, int y, int w, int h, int dpi, byte alpha)
+        public void RenderAndPlace(string text, RECT caret, int fallbackDpi, byte alpha)
         {
-            int margin = Math.Max(5, dpi * 8 / 96);
-            int totalW = w + margin * 2;
-            int totalH = h + margin * 2;
-
-            bool needRender = _cache == null || _cacheText != text || _cacheDpi != dpi || _cacheInnerW != w || _cacheInnerH != h;
-            if (needRender)
+            // Right and Bottom are exclusive. The offset badge may otherwise select
+            // a different monitor than the caret at a seam between two displays.
+            var center = new POINT(caret.Left + Math.Max(0, caret.Right - caret.Left - 1) / 2,
+                                   caret.Top + Math.Max(0, caret.Bottom - caret.Top - 1) / 2);
+            IntPtr monitor = Native.MonitorFromPoint(center, 2 /*MONITOR_DEFAULTTONEAREST*/);
+            var info = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+            if (!Native.GetMonitorInfo(monitor, ref info)) return;
+            int dpi = Native.GetMonitorDpi(monitor, fallbackDpi);
+            if (_textScale == 0) _textScale = ReadTextScale();
+            if (_densityMonitor != monitor)
             {
-                var border = new System.Windows.Controls.Border
-                {
-                    Width = w,
-                    Height = h,
-                    CornerRadius = new System.Windows.CornerRadius(dpi * 5.0 / 96.0),
-                    Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromArgb(215, 58, 58, 60)),
-                    HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
-                    VerticalAlignment = System.Windows.VerticalAlignment.Center,
-                    SnapsToDevicePixels = true,
-                    Effect = new System.Windows.Media.Effects.DropShadowEffect
-                    {
-                        BlurRadius = margin * 1.4,
-                        ShadowDepth = 1,
-                        Direction = 270,
-                        Opacity = 0.35,
-                        Color = System.Windows.Media.Colors.Black
-                    }
-                };
-
-                var label = new System.Windows.Controls.TextBlock
-                {
-                    Text = text,
-                    Foreground = System.Windows.Media.Brushes.White,
-                    FontFamily = new System.Windows.Media.FontFamily("Microsoft YaHei UI"),
-                    FontSize = dpi * 13.0 / 96.0,
-                    HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
-                    VerticalAlignment = System.Windows.VerticalAlignment.Center
-                };
-                System.Windows.Media.TextOptions.SetTextRenderingMode(label, System.Windows.Media.TextRenderingMode.Grayscale);
-                System.Windows.Media.TextOptions.SetTextFormattingMode(label, System.Windows.Media.TextFormattingMode.Ideal);
-                border.Child = label;
-
-                var host = new System.Windows.Controls.Grid { Width = totalW, Height = totalH };
-                host.Children.Add(border);
-                host.Measure(new System.Windows.Size(totalW, totalH));
-                host.Arrange(new System.Windows.Rect(0, 0, totalW, totalH));
-
-                var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(totalW, totalH, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
-                rtb.Render(host);
-
-                var bmp = new Bitmap(totalW, totalH, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-                var data = bmp.LockBits(new Rectangle(0, 0, totalW, totalH), System.Drawing.Imaging.ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-                try { rtb.CopyPixels(System.Windows.Int32Rect.Empty, data.Scan0, data.Stride * totalH, data.Stride); }
-                finally { bmp.UnlockBits(data); }
-
-                if (_cache != null) _cache.Dispose();
-                _cache = bmp;
-                _cacheText = text;
-                _cacheDpi = dpi;
-                _cacheInnerW = w;
-                _cacheInnerH = h;
-                _cacheW = totalW;
-                _cacheH = totalH;
+                _pixelsPerInch = Native.GetMonitorPixelDensity(monitor);
+                _densityMonitor = monitor;
             }
 
-            _alpha = alpha;
-            _cacheX = x - margin;
-            _cacheY = y - margin;
+            var layout = new BadgeLayout(text, dpi, _pixelsPerInch, _textScale, info.rcWork);
+            IntPtr bitmap;
+            if (!_surfaces.TryGetValue(layout, out bitmap))
+            {
+                bitmap = CreateSurface(layout);
+                if (_surfaces.Count >= 16) ClearSurfaces();
+                _surfaces.Add(layout, bitmap);
+            }
 
-            UpdateLayered(_cacheX, _cacheY, _cacheW, _cacheH, _cache, _alpha);
-            Native.SetWindowPos(_hwnd, new IntPtr(-1), _cacheX, _cacheY, _cacheW, _cacheH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            _layout = layout;
+            _caret = caret;
+            _position = layout.Position(caret, info.rcWork);
+            _bitmap = bitmap;
+            SetAlpha(alpha);
+            if (!Visible)
+                Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
 
-        void UpdateLayered(int x, int y, int w, int h, Bitmap bmp, byte alpha)
+        static IntPtr CreateSurface(BadgeLayout layout)
         {
-            IntPtr screen = Native.GetDC(IntPtr.Zero);
-            IntPtr mem = Native.CreateCompatibleDC(screen);
-            IntPtr hbmp = bmp.GetHbitmap(Color.FromArgb(0));
-            IntPtr old = Native.SelectObject(mem, hbmp);
+            int size = layout.Size;
+            double scale = layout.Dpi / 96.0;
+            double edge = layout.Edge / scale;
+            double margin = layout.Margin / scale;
+            var root = new Media.ContainerVisual();
+            Media.VisualTreeHelper.SetRootDpi(root, new System.Windows.DpiScale(scale, scale));
+
+            var background = new Media.DrawingVisual
+            {
+                Effect = new System.Windows.Media.Effects.DropShadowEffect
+                {
+                    BlurRadius = margin * 1.4,
+                    ShadowDepth = edge / 22,
+                    Direction = 270,
+                    Opacity = 0.35,
+                    Color = Media.Colors.Black
+                }
+            };
+            root.Children.Add(background);
+            using (var dc = background.RenderOpen())
+            {
+                var fill = new Media.SolidColorBrush(Media.Color.FromArgb(215, 51, 51, 53));
+                double radius = edge * 5 / 22;
+                dc.DrawRoundedRectangle(fill, null, new System.Windows.Rect(margin, margin, edge, edge), radius, radius);
+            }
+
+            // Draw outside the effect. Center the ink, not the font's line box, and
+            // snap its baseline to a whole physical row even at fractional scale.
+            var glyph = new Media.DrawingVisual();
+            root.Children.Add(glyph);
+            Media.TextOptions.SetTextRenderingMode(glyph, Media.TextRenderingMode.Grayscale);
+            Media.TextOptions.SetTextHintingMode(glyph, Media.TextHintingMode.Fixed);
+            var label = new Media.FormattedText(layout.Text, CultureInfo.GetCultureInfo("zh-CN"),
+                System.Windows.FlowDirection.LeftToRight, new Media.Typeface("Microsoft YaHei UI"),
+                layout.Em / scale, Media.Brushes.White, null, Media.TextFormattingMode.Ideal, scale);
+            double centerFromBaseline = label.Height + label.OverhangAfter - label.Extent / 2 - label.Baseline;
+            double baseline = Math.Round(size / 2.0 - centerFromBaseline * scale);
+            // Snap the central stroke to a pixel center, not the badge width to an
+            // odd number. Even widths only need a half-pixel adjustment to the ink.
+            double centerX = (size - 1) / 2 + 0.5;
+            using (var dc = glyph.RenderOpen())
+                dc.DrawText(label, new System.Windows.Point(centerX / scale - label.Width / 2, baseline / scale - label.Baseline));
+
+            var image = new Media.Imaging.RenderTargetBitmap(size, size, layout.Dpi, layout.Dpi, Media.PixelFormats.Pbgra32);
+            image.Render(root);
+
+            // UpdateLayeredWindow consumes premultiplied BGRA directly. Avoid a second
+            // alpha multiplication of the antialiased strokes in Bitmap.GetHbitmap.
+            var header = new BITMAPINFOHEADER
+            {
+                biSize = Marshal.SizeOf(typeof(BITMAPINFOHEADER)),
+                biWidth = size, biHeight = -size, biPlanes = 1, biBitCount = 32
+            };
+            IntPtr pixels;
+            IntPtr bitmap = Native.CreateDIBSection(IntPtr.Zero, ref header, 0, out pixels, IntPtr.Zero, 0);
+            if (bitmap == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
             try
             {
-                var dst = new POINT(x, y);
-                var src = new POINT(0, 0);
-                var size = new SIZE(w, h);
-                var blend = new BLENDFUNCTION { BlendOp = 0, SourceConstantAlpha = alpha, AlphaFormat = 1 };
-                Native.UpdateLayeredWindow(_hwnd, screen, ref dst, ref size, mem, ref src, 0, ref blend, ULW_ALPHA);
+                image.CopyPixels(System.Windows.Int32Rect.Empty, pixels, size * size * 4, size * 4);
+                return bitmap;
             }
-            finally
+            catch
             {
-                Native.SelectObject(mem, old);
-                Native.DeleteObject(hbmp);
-                Native.DeleteDC(mem);
-                Native.ReleaseDC(IntPtr.Zero, screen);
+                Native.DeleteObject(bitmap);
+                throw;
             }
         }
 
         public void SetAlpha(byte a)
         {
             _alpha = a;
-            if (_cache != null && _hwnd != IntPtr.Zero)
-                UpdateLayered(_cacheX, _cacheY, _cacheW, _cacheH, _cache, a);
+            if (_bitmap == IntPtr.Zero) return;
+            IntPtr old = Native.SelectObject(_memDc, _bitmap);
+            try
+            {
+                var src = new POINT();
+                var size = new SIZE(_layout.Size, _layout.Size);
+                var blend = new BLENDFUNCTION { SourceConstantAlpha = a, AlphaFormat = 1 };
+                Native.UpdateLayeredWindow(Handle, IntPtr.Zero, ref _position, ref size, _memDc, ref src, 0, ref blend, ULW_ALPHA);
+            }
+            finally
+            {
+                Native.SelectObject(_memDc, old);
+            }
         }
 
         public void HideWindow()
         {
-            if (_hwnd != IntPtr.Zero) Native.ShowWindow(_hwnd, SW_HIDE);
+            Native.ShowWindow(Handle, SW_HIDE);
+        }
+
+        void ClearSurfaces()
+        {
+            foreach (var bitmap in _surfaces.Values) Native.DeleteObject(bitmap);
+            _surfaces.Clear();
+            _bitmap = IntPtr.Zero;
         }
 
         public void Dispose()
         {
-            if (_cache != null) { _cache.Dispose(); _cache = null; }
-            if (_hwnd != IntPtr.Zero) { Native.DestroyWindow(_hwnd); _hwnd = IntPtr.Zero; }
+            ClearSurfaces();
+            if (_memDc != IntPtr.Zero) { Native.DeleteDC(_memDc); _memDc = IntPtr.Zero; }
+            if (Handle != IntPtr.Zero) DestroyHandle();
         }
     }
 
@@ -1902,6 +2452,40 @@ namespace ImeCaretIndicator
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    struct MSG
+    {
+        public IntPtr hwnd;
+        public uint message;
+        public IntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public POINT pt;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RAWINPUTDEVICE
+    {
+        public ushort usagePage, usage;
+        public uint flags;
+        public IntPtr target;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RAWINPUTHEADER
+    {
+        public uint type, size;
+        public IntPtr device, wParam;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RAWKEYBOARDINPUT
+    {
+        public RAWINPUTHEADER header;
+        public ushort makeCode, flags, reserved, vkey;
+        public uint message, extraInformation;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     struct GUITHREADINFO
     {
         public int cbSize;
@@ -1916,21 +2500,6 @@ namespace ImeCaretIndicator
         public int cbSize;
         public RECT rcMonitor, rcWork;
         public int dwFlags;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct KBDLLHOOKSTRUCT
-    {
-        public uint vkCode, scanCode, flags, time;
-        public IntPtr extraInfo;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct MSLLHOOKSTRUCT
-    {
-        public POINT pt;
-        public uint mouseData, flags, time;
-        public IntPtr extraInfo;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1953,6 +2522,14 @@ namespace ImeCaretIndicator
         public IntPtr hIconSm;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct BITMAPINFOHEADER
+    {
+        public int biSize, biWidth, biHeight;
+        public ushort biPlanes, biBitCount;
+        public int biCompression, biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant;
+    }
+
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     struct BLENDFUNCTION
     {
@@ -1973,7 +2550,6 @@ namespace ImeCaretIndicator
     {
         public delegate IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
         public delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
-        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
         public delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
 
         const int SM_XVIRTUALSCREEN = 76;
@@ -1982,7 +2558,14 @@ namespace ImeCaretIndicator
         const int SM_CYVIRTUALSCREEN = 79;
         const int WM_GETFONT = 0x0031;
         const int DWMWA_CLOAKED = 14;
-        const int CURSOR_SHOWING = 0x00000001;
+
+        public static void ReleaseCom(object obj)
+        {
+            if (obj != null && Marshal.IsComObject(obj))
+            {
+                try { Marshal.ReleaseComObject(obj); } catch { }
+            }
+        }
 
         public static bool TryGetGuiThreadInfo(uint tid, out GUITHREADINFO info)
         {
@@ -2007,34 +2590,44 @@ namespace ImeCaretIndicator
 
         public static int GetWindowMonitorDpi(IntPtr hwnd)
         {
-            try
-            {
-                IntPtr mon = MonitorFromWindow(hwnd, 2);
-                uint dx, dy;
-                if (mon != IntPtr.Zero && GetDpiForMonitor(mon, 0, out dx, out dy) == 0 && dx >= 72 && dx <= 480)
-                    return (int)dx;
-            }
-            catch { }
-            return 96;
+            return GetMonitorDpi(MonitorFromWindow(hwnd, 2), 96);
         }
 
-        public static int GetPointMonitorDpi(int x, int y)
+        public static int GetPointMonitorDpi(int x, int y, int fallbackDpi = 96)
+        {
+            return GetMonitorDpi(MonitorFromPoint(new POINT(x, y), 2), fallbackDpi);
+        }
+
+        public static int GetMonitorDpi(IntPtr monitor, int fallbackDpi)
+        {
+            int dpi = QueryDpi(monitor, 0 /*MDT_EFFECTIVE_DPI*/);
+            return dpi >= 72 && dpi <= 480 ? dpi : fallbackDpi;
+        }
+
+        public static int GetMonitorPixelDensity(IntPtr monitor)
+        {
+            // An RDP desktop need not be shown on the server's physical panel.
+            if (GetSystemMetrics(0x1000 /*SM_REMOTESESSION*/) != 0) return 0;
+            return QueryDpi(monitor, 2 /*MDT_RAW_DPI*/);
+        }
+
+        static int QueryDpi(IntPtr monitor, int type)
         {
             try
             {
-                IntPtr mon = MonitorFromPoint(new POINT(x, y), 2);
                 uint dx, dy;
-                if (mon != IntPtr.Zero && GetDpiForMonitor(mon, 0, out dx, out dy) == 0 && dx >= 72 && dx <= 480)
-                    return (int)dx;
+                if (monitor == IntPtr.Zero || GetDpiForMonitor(monitor, type, out dx, out dy) != 0)
+                    return 0;
+                if (type == 0) return (int)dx;
+                // Discard implausible display metadata and non-square pixel estimates.
+                if (dx >= 50 && dx <= 600 && Math.Abs((double)dx - dy) <= dx * 0.05)
+                    return (int)((dx + dy + 1) / 2);
             }
-            catch { }
-            return 96;
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+            return 0;
         }
 
-        /// <summary>
-        /// Converts a client-space caret rect to physical screen coordinates, properly scaling
-        /// System-DPI-aware and DPI-unaware windows across mixed-DPI monitors.
-        /// </summary>
         public static double GetWindowDpiScale(IntPtr hwnd)
         {
             try
@@ -2077,7 +2670,7 @@ namespace ImeCaretIndicator
             try
             {
                 IntPtr hFont;
-                if (SendMessageTimeout(hwnd, WM_GETFONT, IntPtr.Zero, IntPtr.Zero, 0x0002, 40, out hFont) == IntPtr.Zero || hFont == IntPtr.Zero)
+                if (SendMessageTimeout(hwnd, WM_GETFONT, IntPtr.Zero, IntPtr.Zero, 0x0002, 35, out hFont) == IntPtr.Zero || hFont == IntPtr.Zero)
                     return 0;
                 IntPtr hdc = GetDC(hwnd);
                 if (hdc == IntPtr.Zero) return 0;
@@ -2118,15 +2711,6 @@ namespace ImeCaretIndicator
             catch { return false; }
         }
 
-        public static bool IsIBeamCursor()
-        {
-            var ci = new CURSORINFO { cbSize = Marshal.SizeOf(typeof(CURSORINFO)) };
-            if (!GetCursorInfo(ref ci)) return false;
-            if ((ci.flags & CURSOR_SHOWING) == 0 || ci.hCursor == IntPtr.Zero) return false;
-            IntPtr ibeam = LoadCursor(IntPtr.Zero, new IntPtr(32513 /*IDC_IBEAM*/));
-            return ibeam != IntPtr.Zero && ci.hCursor == ibeam;
-        }
-
         public static string GetWindowClassName(IntPtr hwnd)
         {
             var sb = new StringBuilder(128);
@@ -2134,13 +2718,8 @@ namespace ImeCaretIndicator
             return n > 0 ? sb.ToString() : string.Empty;
         }
 
-        public static string GetWindowTitle(IntPtr hwnd)
-        {
-            var sb = new StringBuilder(128);
-            int n = GetWindowText(hwnd, sb, sb.Capacity);
-            return n > 0 ? sb.ToString() : string.Empty;
-        }
-
+        [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string name);
         [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
         [DllImport("user32.dll")] public static extern IntPtr GetWindowDpiAwarenessContext(IntPtr hwnd);
@@ -2154,11 +2733,9 @@ namespace ImeCaretIndicator
         [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
         [DllImport("user32.dll")] public static extern bool GetCursorInfo(ref CURSORINFO pci);
         [DllImport("user32.dll")] public static extern IntPtr LoadCursor(IntPtr hInstance, IntPtr lpCursorName);
-        [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT pt);
         [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
         [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
-        [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder name, int maxCount);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int maxCount);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
@@ -2178,11 +2755,16 @@ namespace ImeCaretIndicator
         [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr hook, int nCode, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
         [DllImport("user32.dll")] public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string name);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+        [DllImport("user32.dll")] public static extern bool RegisterRawInputDevices(ref RAWINPUTDEVICE device, uint count, uint size);
+        [DllImport("user32.dll")] public static extern uint GetRawInputData(IntPtr input, uint command, out RAWKEYBOARDINPUT data, ref uint size, uint headerSize);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr DispatchMessage(ref MSG lpMsg);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool PostThreadMessage(uint idThread, uint Msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr hIcon);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr RegisterClassEx(ref WNDCLASSEX wc);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr CreateWindowEx(int exStyle, string cls, string name, int style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
-        [DllImport("user32.dll")] public static extern IntPtr DefWindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr DefWindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
         [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
         [DllImport("user32.dll")] public static extern bool DestroyWindow(IntPtr hWnd);
@@ -2192,6 +2774,7 @@ namespace ImeCaretIndicator
         [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hdc);
         [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
         [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr obj);
+        [DllImport("gdi32.dll", SetLastError = true)] public static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER info, uint usage, out IntPtr bits, IntPtr section, uint offset);
         [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] public static extern bool GetTextMetricsW(IntPtr hdc, out TEXTMETRICW lptm);
         [DllImport("user32.dll")] public static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr dstDc, ref POINT dst, ref SIZE size, IntPtr srcDc, ref POINT src, int colorKey, ref BLENDFUNCTION blend, int flags);
     }

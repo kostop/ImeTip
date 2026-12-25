@@ -6,8 +6,10 @@ Windows 上的 macOS 风格中英文输入状态提示：在文本光标**右下
 
 ## 效果
 
-- 22×22 逻辑像素方形，5px 圆角，半透明深灰背景 + 柔和阴影，白色 13px 系统字体
-- 80ms 淡入、150ms 淡出；输入时跟随光标移动，空闲 1.2s 后淡出
+- 深灰圆角方块和白字按**光标所在屏幕的物理像素密度**自动调整，目标边长约 6.35 毫米。为兼顾 Windows 缩放，尺寸在 22 逻辑像素的 80%～125% 范围内校正，再跟随「文本大小」放大。最小边长 20 物理像素
+- 远程桌面会话或屏幕未提供可靠密度时，改按 Windows 缩放计算。两台电脑通过键鼠共享分别使用实体屏幕时，各自按本机屏幕适配
+- 拖动窗口跨屏或更改显示设置时自动适配，无需重启。靠近屏幕边缘时改放在光标左侧或上方，避开任务栏
+- 单按 Shift 切换时直接显示，普通焦点提示用 80ms 淡入；输入时跟随光标移动，空闲 1.2s 后用 150ms 淡出
 - 支持切换输入法（Shift / Ctrl+Space / Win+Space）、Caps Lock 以及首次点击输入框即时触发
 - 仅在可编辑输入场景触发，自动屏蔽浏览器只读正文、按钮与菜单等非输入区域
 - 托盘图标右键：开机启动 / 退出
@@ -18,12 +20,13 @@ Windows 上的 macOS 风格中英文输入状态提示：在文本光标**右下
 
 1. **系统插入符（`GetGUIThreadInfo`）**：覆盖记事本、WinForms、RichEdit、Scintilla、经典控制台以及 Qt 5 `QWindowsInputContext` 在鼠标松开后创建的 2×2 隐形插入符；支持混合 DPI 多屏物理坐标换算、虚拟屏幕边界校验与选中文本时的位置保持
 2. **MSAA 插入符（`OBJID_CARET`）**：覆盖 Chrome、Edge、VS Code、Electron 与小尺寸位图插入符；校验 `STATE_SYSTEM_INVISIBLE` 过滤失焦残留
-3. **原生 UIA 3.0 COM（`CUIAutomation8`，250ms 事务超时）**：优先 `TextPattern2::GetCaretRange`，回退 `TextPattern::GetSelection` + 标准单字符扩格（`ExpandToEnclosingUnit(Character)` + `CompareEndpoints` 方向判定）与行尾向前回退 1 字符，并辅以可编辑空输入框定位与只读 `Document` 黑名单拦截——原生覆盖 **Windows Terminal（含 OMP 等 TUI）**、WinUI 3、Word、WPF、Listary 及开放无障碍树的应用
-4. **真实光标 / 实时候选窗窗口锚定（`EVENT_OBJECT_SHOW`）**：持续观察真实插入符与微信输入法、微软拼音、搜狗、小狼毫等输入法候选窗（自动过滤阴影/装饰窗），按窗口相对坐标持久化锚定（按上下半区自动贴顶/贴底、按回车回到行首），**绝不用鼠标点击坐标伪造光标位置**
+3. **原生 UIA 3.0 COM（`CUIAutomation8`，120ms 事务超时，独立 MTA 后台线程）**：优先 `TextPattern2::GetCaretRange`，回退 `TextPattern::GetSelection` + 标准单字符扩格（`ExpandToEnclosingUnit(Character)` + `CompareEndpoints` 方向判定）与行尾向前回退 1 字符，并辅以可编辑空输入框定位与只读 `Document` 黑名单拦截——原生覆盖 **Windows Terminal（含 OMP 等 TUI）**、WinUI 3、Word、WPF、Listary 及开放无障碍树的应用
+4. **真实光标 / 实时候选窗窗口锚定（`EVENT_OBJECT_SHOW` 事件驱动，无定时全量枚举）**：观察真实插入符与微信输入法、微软拼音、搜狗、小狼毫等输入法候选窗（自动过滤阴影/装饰窗），按窗口相对坐标持久化锚定（按上下半区自动贴顶/贴底、按回车回到行首），**绝不用鼠标点击坐标伪造光标位置**
 5. **指针最后兜底**：仅在完全未观测到任何真实光标或候选窗的 IME 窗口内切换状态时生效
 
-- **输入法状态**：`GetKeyboardLayout` 判断中文布局，优先对焦点子控件调用 `ImmGetDefaultIMEWnd` + `WM_IME_CONTROL`（保留 `IMC_GETOPENSTATUS` 检查规避微信 CUAS 假镜像，并过滤切换瞬间的非法脏位），对延迟上报状态的场景配合 Shift 短按防抖推断
-- **渲染**：WPF 矢量绘制到 `RenderTargetBitmap`（预乘 alpha）并缓存同状态位图，`UpdateLayeredWindow` 零抢焦点合成
+- **轻量架构**：实体键盘通过 Windows Raw Input 异步接收，低级键盘钩子兼容模拟输入和注册失败的情况。窗口变化由 `SetWinEventHook` 通知；不安装低级鼠标钩子，也不常驻轮询。切换输入状态时若暂时取不到光标，会在同一输入控件补查一次。
+- **输入法状态**：单按 Shift 后，连续两次读到一致的新状态就显示，不再固定等待。仍读到原状态时会短暂复查；确认未切换也会提示当前状态。连续按时以最后一次为准，短暂的旧读数不会立即改回标识。ImeTip 只读取状态，不猜测或代替你切换输入法。
+- **渲染**：使用 WPF（DirectWrite）在目标 DPI 下直接绘制，文字与阴影分层，按状态、DPI 和实际尺寸缓存位图。淡入淡出复用位图，不抢输入焦点
 
 ## 直接运行（免构建）
 
